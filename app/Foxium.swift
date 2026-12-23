@@ -432,20 +432,9 @@ struct EditFields: View {
                 number("Distancia (mm)",distance) { .press(id,face,$0) }
                 Button("Previsualizar") { preview(edited) }.disabled(!canPreview)
             case .bend(let bend):
-                let fields = Binding(get: { bend },set: { operation = .bend($0) })
-                Text("Tramos rectos hasta las tangencias, en mm.").font(.caption)
-                TextField("Tramo A",value:fields.a,format:.number)
-                TextField("Tramo B",value:fields.b,format:.number)
-                TextField("Ancho",value:fields.width,format:.number)
-                TextField("Espesor",value:fields.thickness,format:.number)
-                TextField("Radio interior",value:fields.radius,format:.number)
-                TextField("Giro (°)",value:Binding(get:{ bend.degrees },set:{ fields.angle.wrappedValue = $0 }),format:.number)
-                Text("Giro desde la chapa plana · 1° a 179°").font(.caption)
-                TextField("Factor K",value:fields.k,format:.number)
-                if (try? bend.profile()) != nil {
-                    Text("Desarrollo · \(bend.flatLength.formatted()) × \(bend.width.formatted()) mm")
-                    Text("Centro de pliegue a \((bend.a+bend.allowance/2).formatted()) mm desde A. Verifica K con tu proceso.").font(.caption)
-                }
+                // Reads the live value: a field committing late must not restore a removed bend.
+                SheetBendEditor(bend:Binding(get:{ if case .bend(let live) = operation { live } else { bend } },
+                                             set:{ operation = .bend($0) }))
                 Button("Previsualizar") { preview(edited) }.disabled(!canPreview)
             case .bearing(let bearing):
                 let parameters = Binding(get: { bearing },set: { operation = .bearing($0) })

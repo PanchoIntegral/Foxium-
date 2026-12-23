@@ -670,6 +670,7 @@ struct WorkspaceChecks {
         try checkEngineering()
         try await checkMaterials()
         try checkConstraints()
+        try checkSheet()
         try await checkTransmission()
         try await checkMechanisms()
         try await checkExplosion()
@@ -807,6 +808,102 @@ struct WorkspaceChecks {
         }
         print("Workspace, MCP revisions, revocation, parameter edit and printability passed.")
     }
+    @MainActor
+    static func checkSheet() throws {
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a-b) < 1e-8 }
+        func solid(_ sheet: SheetBend) throws -> Body {
+            try Kernel.bodies(Project(features:[Feature(operation:.bend(sheet))]))[0]
+        }
+        func rejected(_ sheet: SheetBend, _ reason: String) {
+            do {
+                _ = try sheet.flatOutline()
+                fatalError("Invalid sheet accepted: \(sheet)")
+            } catch { precondition(error.localizedDescription.contains(reason),"\(error) \(sheet)") }
+        }
+
+        // The single-bend formula from before spans were chained. Results must be bit-identical.
+        for sheet in [SheetBend(),SheetBend(a:37.3,b:11.7,thickness:1.3,radius:2.9,k:0.33,angle:133.7),
+                      SheetBend(a:0.7,b:91.1,thickness:0.1,radius:0.7,angle:1),SheetBend(angle:179)] {
+            let r = sheet.degrees * .pi/180, outer = sheet.radius + sheet.thickness
+            let center = SIMD2(sheet.a,outer), radial = SIMD2(sin(r),-cos(r)), tangent = SIMD2(cos(r),sin(r))
+            let outside = center + outer*radial, inside = center + sheet.radius*radial
+            let vertices = try sheet.profile().vertices
+            precondition(vertices == [
+                SketchVertex(position:[0,0]), SketchVertex(position:[sheet.a,0],arcDegrees:sheet.degrees),
+                SketchVertex(position:outside), SketchVertex(position:outside + sheet.b*tangent),
+                SketchVertex(position:inside + sheet.b*tangent), SketchVertex(position:inside,arcDegrees:-sheet.degrees),
+                SketchVertex(position:[sheet.a,sheet.thickness]), SketchVertex(position:[0,sheet.thickness])
+            ])
+            precondition(sheet.flatLength == sheet.a + sheet.b + r*(sheet.radius + sheet.k*sheet.thickness))
+        }
+        let old = try JSONDecoder().decode(SheetBend.self,from:Data(#"{"a":40,"b":20,"width":30,"thickness":2,"radius":3,"k":0.4}"#.utf8))
+        precondition(old == SheetBend() && old.degrees == 90 && old.folds.count == 1)
+        precondition(Feature(operation:.bend(old)).title == "Chapa plegada \(90.0.formatted())°")
+
+        let u = SheetBend(second:SheetFold())
+        var z = u
+        z.second!.down = true
+        let restored = try JSONDecoder().decode(Project.self,from:JSONEncoder().encode(Project(features:[Feature(operation:.bend(z))])))
+        precondition(restored.features[0].operation == .bend(z))
+        // Straight spans plus annular sectors: (90·2 + 2·(π/4)(5²−3²))·30.
+        for (sheet,size) in [(u,SIMD3(45.0,30,30)),(z,SIMD3(78.0,30,30))] {
+            precondition(near(sheet.flatLength,90 + 3.8 * .pi))
+            let body = try solid(sheet)
+            precondition(length(body.dimensions - size) < 1e-5,"\(body.dimensions)")
+            precondition(abs(body.volume - (180 + 8 * .pi)*30) < 1e-4)
+        }
+        precondition(near(u.foldCenters[0],40 + 0.95 * .pi) && near(u.foldCenters[1],60 + 2.85 * .pi))
+        // Reversing both bends mirrors the part.
+        var mirrored = z
+        mirrored.down = true
+        mirrored.second!.down = false
+        let mirror = try solid(mirrored)
+        precondition(length(mirror.dimensions - [78,30,30]) < 1e-5 && abs(mirror.volume - (180 + 8 * .pi)*30) < 1e-4)
+
+        // 60° up and 60° down with different radii and K. The last span ends parallel to the first.
+        let step = SheetBend(angle:60,second:SheetFold(length:30,degrees:60,radius:5,k:0.5,down:true))
+        let offset = try solid(step), turn = Double.pi/3
+        precondition(near(step.flatLength,90 + turn*3.8 + turn*6))
+        precondition(abs(offset.volume - (180 + turn/2*(16 + 24))*30) < 1e-4)
+        let run = 40 + 5*sin(turn) + 20*cos(turn) + 5*sin(turn) + 30
+        let rise = 5*(1-cos(turn)) + 20*sin(turn) + 5*(1-cos(turn)) + 2
+        precondition(length(offset.dimensions - [run,rise,30]) < 1e-5,"\(offset.dimensions)")
+
+        // Two 135° bends form a right triangle, so span C lands squarely on the inner face of span A.
+        let tangency = 3*tan(3 * Double.pi/8), reach = (20 + 2*tangency)/2.squareRoot() - tangency
+        func hook(_ c: Double) -> SheetBend {
+            SheetBend(a:80,angle:135,second:SheetFold(length:c,degrees:135))
+        }
+        _ = try solid(hook(reach - 0.01))
+        for c in [reach,reach + 1,reach + 20] { rejected(hook(c),"se tocan") }
+        // Two 179° turns stack span C onto span A; the same turns in opposite senses do not.
+        rejected(SheetBend(angle:179,second:SheetFold(degrees:179)),"se tocan")
+        _ = try solid(SheetBend(angle:179,second:SheetFold(degrees:179,down:true)))
+
+        for bad in [Double.nan,.infinity,-.infinity,0,-1,10001] {
+            rejected(SheetBend(second:SheetFold(length:bad)),"dimensiones")
+            rejected(SheetBend(second:SheetFold(radius:bad)),"dimensiones")
+            rejected(SheetBend(b:bad,second:SheetFold()),"dimensiones")
+            rejected(SheetBend(second:SheetFold(degrees:bad)),"giro")
+        }
+        for bad in [Double.nan,-0.1,1.1] { rejected(SheetBend(second:SheetFold(k:bad)),"factor K") }
+        rejected(SheetBend(second:SheetFold(degrees:180)),"giro")
+        rejected(SheetBend(a:9000,b:1500,second:SheetFold(length:9000,down:true)),"coordenadas")
+
+        let outline = try z.flatOutline(), l = z.flatLength
+        precondition(outline == [[0,0],[l,0],[l,30],[0,30]])
+        let codes = String(decoding:try z.flatDXF(),as:UTF8.self).components(separatedBy:"\n")
+        func values(_ code: String) -> [String] {
+            stride(from:0,to:codes.count-1,by:2).filter { codes[$0] == code }.map { codes[$0+1] }
+        }
+        precondition(values("9").contains("$INSUNITS") && values("70") == ["4"])
+        precondition(values("8") == Array(repeating:"CORTE",count:4))
+        let starts = zip(values("10"),values("20")).map { SIMD2(Double($0)!,Double($1)!) }
+        let ends = zip(values("11"),values("21")).map { SIMD2(Double($0)!,Double($1)!) }
+        precondition(starts == outline && ends == Array(outline.dropFirst()) + [outline[0]])
+        print("Two-bend sheet: U and Z solids, flat length, contacts, old files and closed DXF passed.")
+    }
+
     @MainActor
     static func checkMaterials() async throws {
         func near(_ a: Double, _ b: Double) -> Bool { abs(a-b) < 1e-6 }

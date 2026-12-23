@@ -113,7 +113,13 @@ extension Feature {
         case .relief(_, let depth, _): parameters = ["depth": depth]
         case .revolve(_, let angle): parameters = ["degrees": angle]
         case .press(_,let face,let distance): parameters = ["faceNumber": Double(face),"distance": distance]
-        case .bend(let b): parameters = ["legA":b.a, "legB":b.b, "width":b.width, "thickness":b.thickness, "radius":b.radius, "k":b.k, "degrees":b.degrees]
+        case .bend(let b):
+            var values = ["legA":b.a, "legB":b.b, "width":b.width, "thickness":b.thickness, "radius":b.radius, "k":b.k, "degrees":b.degrees]
+            if b.down == true { values["down"] = 1 }
+            if let c = b.second {
+                values.merge(["legC":c.length, "radius2":c.radius, "k2":c.k, "degrees2":c.degrees, "down2":c.down ? 1 : 0]) { $1 }
+            }
+            parameters = values
         case .bearing(let b): parameters = ["bore": b.bore, "outer": b.outer, "width": b.width, "ball": b.ball, "count": Double(b.count)]
         case .transmission(_,_,let angle): parameters = ["angle": angle]
         case .gear(let g): parameters = ["teeth": Double(g.teeth), "module": g.module, "thickness": g.thickness, "bore": g.bore]
