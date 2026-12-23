@@ -681,6 +681,7 @@ struct WorkspaceChecks {
         try await checkDetails()
         try await checkDocuments()
         try await checkAgentExport()
+        try checkToolpath()
         if MTLCreateSystemDefaultDevice() != nil {
             let viewport = MetalViewport()
             precondition(viewport.isAccessibilityElement() && viewport.accessibilityLabel() == "Modelo 3D")
@@ -902,6 +903,73 @@ struct WorkspaceChecks {
         let ends = zip(values("11"),values("21")).map { SIMD2(Double($0)!,Double($1)!) }
         precondition(starts == outline && ends == Array(outline.dropFirst()) + [outline[0]])
         print("Two-bend sheet: U and Z solids, flat length, contacts, old files and closed DXF passed.")
+    }
+
+    static func checkToolpath() throws {
+        let rectangle: [SIMD2<Double>] = [[0,0],[60,0],[60,40],[0,40]]
+        func path(_ contour: [SIMD2<Double>], closed: Bool = true, diameter: Double = 6, depth: Double = 2,
+                  feed: Double = 600, retract: Double = 5) throws -> Toolpath {
+            try Toolpath(contour:contour,closed:closed,diameter:diameter,depth:depth,feed:feed,retract:retract)
+        }
+        // Samples every cut and checks that the tool touches the part without entering it.
+        func envelope(_ contour: [SIMD2<Double>], diameter: Double = 6) throws -> SIMD2<Double> {
+            let moves = try path(contour,diameter:diameter).moves
+            precondition(moves.first!.kind == .travel && moves[1].kind == .plunge && moves.last!.kind == .retract)
+            precondition(moves.dropFirst(2).dropLast().allSatisfy { $0.kind == .cut && $0.start.z == -2 && $0.end.z == -2 })
+            precondition(moves.allSatisfy { $0.kind != .travel || ($0.start.z == 5 && $0.end.z == 5) })
+            precondition(moves[1].start.z == 5 && moves[1].end.z == -2 && moves.last!.start.z == -2 && moves.last!.end.z == 5)
+            precondition(zip(moves,moves.dropFirst()).allSatisfy { $0.end == $1.start } && moves[1].end == moves.last!.start)
+            let sides = Array(zip(contour,contour.dropFirst() + contour.prefix(1)))
+            let area = sides.reduce(0) { $0 + $1.0.x*$1.1.y - $1.0.y*$1.1.x }
+            var low = SIMD2(Double.infinity,.infinity), high = -low
+            for move in moves where move.kind == .cut {
+                for step in 0...50 {
+                    let t = Double(step)/50, start = SIMD2(move.start.x,move.start.y), end = SIMD2(move.end.x,move.end.y)
+                    var p = start + (end-start)*t
+                    if let arc = move.arc {
+                        let v = start-arc.center, c = cos(arc.sweep*t), s = sin(arc.sweep*t)
+                        p = arc.center + SIMD2(v.x*c-v.y*s,v.x*s+v.y*c)
+                        precondition(step < 50 || distance(p,end) < 1e-9)
+                    }
+                    let gap = sides.map { a,b in distance(p,a + (b-a)*min(max(dot(p-a,b-a)/length_squared(b-a),0),1)) }.min()!
+                    precondition(abs(gap - diameter/2) < 1e-9)
+                    precondition(sides.contains { a,b in ((b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x))*area < 0 })
+                    low = min(low,p); high = max(high,p)
+                }
+            }
+            return high-low
+        }
+        for contour in [rectangle,rectangle.reversed(),[[0,0],[30,0],[60,0],[60,40],[0,40]]] as [[SIMD2<Double>]] {
+            let size = try envelope(contour), result = try path(contour), cut = 200 + 6 * Double.pi
+            precondition(distance(size,[66,46]) < 1e-9)
+            precondition(abs(result.cutLength-cut) < 1e-9 && abs(result.feedMinutes-(cut+14)/600) < 1e-12)
+        }
+        _ = try envelope([[0,0],[50,0],[5,20]],diameter:10)
+        let bend = SheetBend(), flat = try envelope(bend.flatOutline())
+        precondition(distance(flat,[bend.flatLength+6,bend.width+6]) < 1e-9)
+
+        func rejected(_ text: String, _ make: () throws -> Toolpath) {
+            do { _ = try make() }
+            catch { precondition(error.localizedDescription.contains(text),error.localizedDescription); return }
+            fatalError("Invalid toolpath accepted: \(text)")
+        }
+        rejected("abierto") { try path(rectangle,closed:false) }
+        for bad in [Double.nan,.infinity,-.infinity,0,-1] {
+            rejected("diámetro") { try path(rectangle,diameter:bad) }
+            rejected("profundidad") { try path(rectangle,depth:bad) }
+            rejected("avance") { try path(rectangle,feed:bad) }
+            rejected("retirada") { try path(rectangle,retract:bad) }
+        }
+        rejected("cóncavo") { try path([[0,0],[60,0],[60,20],[20,20],[20,40],[0,40]]) }
+        rejected("se cruza") { try path([[0,0],[60,40],[60,0],[0,40]]) }
+        let star = (0..<5).map { i in SIMD2(cos(Double(i)*0.8 * .pi),sin(Double(i)*0.8 * .pi))*20 }
+        rejected("se cruza") { try path(star) }
+        rejected("se cruza") { try path(rectangle + rectangle) }
+        rejected("degenerado") { try path([[0,0],[10,0],[5,0]]) }
+        for bad in [[],[[0,0],[1,0]],rectangle + [[0,0]],[[0,0],[.nan,0],[0,9]]] as [[SIMD2<Double>]] {
+            rejected("puntos válidos") { try path(bad) }
+        }
+        print("Toolpath: 66 x 46 mm envelope, constant tool radius, safe travel and rejected contours passed.")
     }
 
     @MainActor
