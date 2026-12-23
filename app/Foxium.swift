@@ -626,6 +626,7 @@ struct WorkspaceView: View {
     @State private var partsReport: PartsReport?
     @State private var drawing = false
     @State private var simulating = false
+    @State private var exploding = false
     @State private var faceTriangles: [SIMD2<Double>] = []
     @State private var polygonEditor: Feature?
     @State private var camera = "Isométrica"
@@ -800,6 +801,9 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $simulating) {
             Simulation(bodies: store.bodies)
+        }
+        .sheet(isPresented: $exploding) {
+            ExplodedView(bodies: store.bodies, selected: Set(store.selectionIDs))
         }
         .sheet(isPresented: $assistant) {
             AssistantSheet(bodyID: store.selectionIDs.count == 1 ? bodySelection?.id : nil) { feature in
@@ -997,6 +1001,8 @@ struct WorkspaceView: View {
                 }.disabled(bodySelection == nil || store.selectionIDs.count != 1 || store.busy)
                 Button("Simular mecanismo…") { simulating = true }
                     .disabled(!canSimulate)
+                Button("Vista explosionada…") { exploding = true }
+                    .disabled(store.bodies.isEmpty || draft != nil || store.busy || store.featurePreview != nil || store.pendingAgentPlan != nil)
                 Divider()
                 Toggle("Historial", isOn: $showHistory)
                 Toggle("Inspector", isOn: $showInspector)
