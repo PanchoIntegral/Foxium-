@@ -1,8 +1,10 @@
 import PDFKit
 import AppKit
 import Foundation
+import FoxiumEngine
 import Metal
 import simd
+import SwiftUI
 
 @main
 struct WorkspaceChecks {
@@ -680,6 +682,7 @@ struct WorkspaceChecks {
         try checkBars()
         try await checkModeling()
         try await checkDetails()
+        try await checkSurfaces()
         try await checkDocuments()
         try await checkAgentExport()
         try checkToolpath()
@@ -1244,6 +1247,72 @@ struct WorkspaceChecks {
             precondition(abs(store.bodies[0].volume - 11550) < 0.01)
         }
         print("Polygon dimensions, constraint propagation, conflicts, extrusion and history passed.")
+    }
+
+    @MainActor
+    static func checkSurfaces() async throws {
+        func net(_ raised: Double = 0) -> [FXVector] {
+            (0..<16).map { i in
+                let column = Double(i%4), row = Double(i/4)
+                return FXVector(x: column*20,y: row*20,z: column*10 + (i == 5 ? raised : 0))
+            }
+        }
+        weak var released: Surface?
+        let flat: Body = try {
+            let surface = try Surface(net(),rows: 4,columns: 4)
+            released = surface
+            return try surface.preview()
+        }()
+        precondition(released == nil && flat.vertices.allSatisfy { abs($0.z-$0.x/2) < 1e-4 })
+        let raised = try Surface(net(30),rows: 4,columns: 4).preview()
+        let peak = raised.vertices.map { $0.z-$0.x/2 }.max()!
+        precondition(abs(peak-480/81) < 0.1) // Bernstein: 30 * (4/9)^2
+        precondition(raised.volume == 0 && raised.material == nil && !raised.isClosedMesh())
+        let steep = (0..<256).map { i -> FXVector in
+            let column = i%16, row = i/16
+            return FXVector(x: Double(column)*20,y: Double(row)*20,z: (column+row).isMultiple(of: 2) ? 1000 : -1000)
+        }
+        let start = Date()
+        _ = try Surface(steep,rows: 16,columns: 16).preview()
+        precondition(Date().timeIntervalSince(start) < 20,"A steep net must not block the geometry queue")
+        let invalid: [([FXVector],Int,Int)] = [(Array(net().dropLast()),4,4),(net(),4,5),([],0,0),(net(),1,16),(net(),Int.max,2),
+                                      (net(.nan),4,4),(net(.infinity),4,4),(net().map { _ in FXVector() },4,4)]
+        for (points,rows,columns) in invalid {
+            do { _ = try Surface(points,rows: rows,columns: columns); fatalError("Invalid control net accepted") }
+            catch { precondition(!error.localizedDescription.isEmpty) }
+        }
+        // The sheet meshes its default net by itself, on Kernel.queue.
+        let host = NSHostingView(rootView: SurfacePreview())
+        host.frame = CGRect(x: 0,y: 0,width: 890,height: 680)
+        let window = NSWindow(contentRect: host.frame,styleMask: .borderless,backing: .buffered,defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        func viewport(_ view: NSView) -> MetalViewport? {
+            view as? MetalViewport ?? view.subviews.lazy.compactMap(viewport).first
+        }
+        for _ in 0..<500 where viewport(host)?.overlay.center != SIMD3(30,30,0) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(viewport(host)?.overlay.center == SIMD3(30,30,0))
+        // An open surface must be painted from both sides.
+        if let view = viewport(host), view.canRender {
+            view.framebufferOnly = false
+            view.showGrid = false
+            for preset in ["Superior","Inferior"] {
+                view.orient(preset)
+                guard let texture = view.currentDrawable?.texture else { fatalError("Missing drawable") }
+                view.draw(in: view)
+                var pixel = [UInt8](repeating: 0,count: 4)
+                for _ in 0..<200 where pixel[1] < 60 {
+                    try await Task.sleep(for: .milliseconds(10))
+                    texture.getBytes(&pixel,bytesPerRow: 4,from: MTLRegionMake2D(texture.width/2,texture.height/2,1,1),mipmapLevel: 0)
+                }
+                precondition(pixel[1] >= 60,"Surface hidden from \(preset): \(pixel)")
+            }
+        }
+        window.close()
+        print("Open NURBS surface: flat and raised nets, release, rejection, sheet and two-sided drawing passed.")
     }
 
     @MainActor

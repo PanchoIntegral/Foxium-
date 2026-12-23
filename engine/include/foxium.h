@@ -64,6 +64,14 @@ int fx_mesh(const FXShape *shape, double deflection, FXMesh *result, FXError *er
 void fx_free_shape(FXShape *shape);
 void fx_free_mesh(FXMesh result);
 
+// Open NURBS surface. A separate type on purpose: it has no volume and cannot reach
+// fx_measure, fx_export or boolean operations. Release with fx_free_surface.
+typedef struct FXSurface FXSurface;
+// Control points by rows, rows * columns entries. Each side takes 2 to 16.
+FXSurface *fx_surface(const FXVector *points, size_t rows, size_t columns, FXError *error);
+int fx_surface_mesh(const FXSurface *surface, double deflection, FXMesh *result, FXError *error); // fx_free_mesh
+void fx_free_surface(FXSurface *surface);
+
 #ifdef __cplusplus
 }
 #endif
