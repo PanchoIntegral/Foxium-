@@ -67,6 +67,10 @@ final class MetalViewport: MTKView, MTKViewDelegate {
     }
 
     var playback: Playback?
+    /// Presentation-only displacement by body, never written to the document.
+    var offsets: [UUID: SIMD3<Float>] = [:] {
+        didSet { if offsets != oldValue { frameBodies() } }
+    }
     private var batches: [Batch] = []
     private var queue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
@@ -144,12 +148,19 @@ final class MetalViewport: MTKView, MTKViewDelegate {
         if wasEmpty || batches.contains(where: { length(($0.body.minimum + $0.body.maximum) / 2 - center) > radius }) { fit() }
     }
 
-    private func fit() {
+    private func offset(_ body: Body) -> SIMD3<Float> { offsets[body.id] ?? .zero }
+
+    private func frameBodies() {
         guard let first = batches.first?.body else { return }
-        let low = batches.reduce(first.minimum) { simd_min($0, $1.body.minimum) }
-        let high = batches.reduce(first.maximum) { simd_max($0, $1.body.maximum) }
+        let low = batches.reduce(first.minimum + offset(first)) { simd_min($0, $1.body.minimum + offset($1.body)) }
+        let high = batches.reduce(first.maximum + offset(first)) { simd_max($0, $1.body.maximum + offset($1.body)) }
         center = (low + high) / 2
         radius = max(length(high - low) / 2, 0.01)
+    }
+
+    private func fit() {
+        guard !batches.isEmpty else { return }
+        frameBodies()
         zoom = 1
         pan = .zero
     }
@@ -263,6 +274,9 @@ final class MetalViewport: MTKView, MTKViewDelegate {
                 section(count,body.motion?.matrix(turns: turns) ?? matrix_identity_float4x4)
                 return
             }
+            var pose = matrix_identity_float4x4
+            pose.columns.3 = SIMD4(offset(body),1)
+            encoder.setVertexBytes(&pose,length: MemoryLayout<simd_float4x4>.stride,index: 3)
             if let drag = axisDrag {
                 var model = matrix
                 if drag.id == body.id { model.columns.3 = matrix * SIMD4(overlay.translation,1) }
@@ -368,7 +382,7 @@ final class MetalViewport: MTKView, MTKViewDelegate {
     override func rightMouseDown(with event: NSEvent) { dragged = false }
     override func rightMouseDragged(with event: NSEvent) { dragged = true; translate(event) }
     override func rightMouseUp(with event: NSEvent) {
-        guard !dragged, let (id,face,_) = hit(event) else { return }
+        guard !dragged, onContext != nil, let (id,face,_) = hit(event) else { return }
         contextHit = (id,face)
         defer { contextHit = nil }
         let menu = NSMenu()
@@ -454,6 +468,7 @@ final class MetalViewport: MTKView, MTKViewDelegate {
         var result: (Body, UInt32)?
         for batch in batches {
             let vertices = batch.body.vertices
+            let origin = origin - offset(batch.body)
             for index in stride(from: 0, to: vertices.count, by: 3) {
                 let a = vertices[index], b = vertices[index + 1], c = vertices[index + 2]
                 let p = SIMD3(a.x, a.y, a.z)
@@ -476,7 +491,7 @@ final class MetalViewport: MTKView, MTKViewDelegate {
         guard let (body, face) = result else { return nil }
         let tolerance = 16 / (Float(bounds.width) * scale.x)
         let edge = event.modifierFlags.contains(.option)
-            ? body.nearestEdge(to: origin - eye * best, within: tolerance) : nil
+            ? body.nearestEdge(to: origin - offset(body) - eye * best, within: tolerance) : nil
         return (body.id, face, edge)
     }
 
