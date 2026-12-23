@@ -139,7 +139,7 @@ struct Feature: Codable, Identifiable {
         case .press: "Extruir cara"
         case .loft: "Transición"
         case .sweep: "Barrido"
-        case .bend(let bend): "Chapa plegada \(bend.degrees.formatted())°"
+        case .bend(let bend): "Chapa plegada " + bend.folds.map { $0.degrees.formatted() + "°" }.joined(separator:" y ")
         case .bearing: "Rodamiento de bolas"
         case .transmission: "Transmisión"
         case .gear(let gear): "Engranaje · \(gear.teeth) dientes"

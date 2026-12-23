@@ -1,47 +1,194 @@
 import SwiftUI
 import FoxiumEngine
 import UniformTypeIdentifiers
+import simd
+
+// One bend and the straight span after it.
+struct SheetFold: Codable, Equatable {
+    var length = 30.0, degrees = 90.0, radius = 3.0, k = 0.4
+    var down = false
+    var radians: Double { degrees * .pi/180 }
+    func allowance(_ thickness: Double) -> Double { radians * (radius + k*thickness) }
+}
 
 struct SheetBend: Codable, Equatable {
     var a = 40.0, b = 20.0, width = 30.0, thickness = 2.0, radius = 3.0, k = 0.4
     var angle: Double?
+    var down: Bool?
+    var second: SheetFold?
     var degrees: Double { angle ?? 90 }
-    private var radians: Double { degrees * .pi/180 }
-    var allowance: Double { radians * (radius + k*thickness) }
-    var flatLength: Double { a + b + allowance }
+    var folds: [SheetFold] {
+        [SheetFold(length:b,degrees:degrees,radius:radius,k:k,down:down ?? false)] + (second.map { [$0] } ?? [])
+    }
+    var allowance: Double { folds[0].allowance(thickness) }
+    var flatLength: Double { folds.reduce(a) { $0 + $1.length + $1.allowance(thickness) } }
+    // Middle of each bend zone, measured on the flat sheet from the start of span A.
+    var foldCenters: [Double] {
+        var start = a
+        return folds.map { fold in
+            defer { start += fold.allowance(thickness) + fold.length }
+            return start + fold.allowance(thickness)/2
+        }
+    }
 
     func profile() throws -> PolygonSketch {
-        let outer = radius + thickness
-        guard [a,b,width,thickness,radius].allSatisfy({ (0.001...10000).contains($0) }),
-              (0...1).contains(k), max(a,b)+outer <= 10000 else {
-            throw CADFailure.message("Revisa las dimensiones de chapa y el factor K entre 0 y 1.")
+        var straight = a, heading = 0.0
+        var bottom = SIMD2(0.0,0.0), top = SIMD2(0,thickness)
+        var lower = [SketchVertex(position:bottom)], upper = [SketchVertex(position:top)]
+        for fold in folds {
+            let outer = fold.radius + thickness
+            guard [straight,fold.length,width,thickness,fold.radius].allSatisfy({ (0.001...10000).contains($0) }),
+                  (0...1).contains(fold.k), max(straight,fold.length)+outer <= 10000 else {
+                throw CADFailure.message("Revisa las dimensiones de chapa y el factor K entre 0 y 1.")
+            }
+            guard (1...179).contains(fold.degrees), 2*fold.radius*sin(fold.radians/2) >= 0.001 else {
+                throw CADFailure.message("Usa un giro de 1° a 179° y un radio suficiente para el arco.")
+            }
+            let along = SIMD2(cos(heading),sin(heading))
+            bottom += straight*along
+            top += straight*along
+            // Signed distances from each face to the bend center, along the sheet normal.
+            let low = fold.down ? -fold.radius : outer, high = fold.down ? -outer : fold.radius
+            let turn = fold.down ? -fold.degrees : fold.degrees
+            let center = bottom + low*SIMD2(-along.y,along.x)
+            heading += fold.down ? -fold.radians : fold.radians
+            let radial = SIMD2(sin(heading),-cos(heading))
+            lower.append(SketchVertex(position:bottom,arcDegrees:turn))
+            upper.append(SketchVertex(position:top))
+            bottom = center + low*radial
+            top = center + high*radial
+            lower.append(SketchVertex(position:bottom))
+            upper.append(SketchVertex(position:top,arcDegrees:-turn))
+            straight = fold.length
         }
-        guard (1...179).contains(degrees), 2*radius*sin(radians/2) >= 0.001 else {
-            throw CADFailure.message("Usa un giro de 1° a 179° y un radio suficiente para el arco.")
-        }
-        let center = SIMD2(a,outer)
-        let radial = SIMD2(sin(radians),-cos(radians))
-        let tangent = SIMD2(cos(radians),sin(radians))
-        let outside = center + outer*radial, inside = center + radius*radial
-        let profile = PolygonSketch(vertices: [
-            SketchVertex(position:[0,0]), SketchVertex(position:[a,0],arcDegrees:degrees),
-            SketchVertex(position:outside), SketchVertex(position:outside + b*tangent),
-            SketchVertex(position:inside + b*tangent), SketchVertex(position:inside,arcDegrees:-degrees),
-            SketchVertex(position:[a,thickness]), SketchVertex(position:[0,thickness])
-        ])
+        let end = straight*SIMD2(cos(heading),sin(heading))
+        lower.append(SketchVertex(position:bottom + end))
+        upper.append(SketchVertex(position:top + end))
+        let profile = PolygonSketch(vertices:lower + upper.reversed())
         guard profile.vertices.allSatisfy({ abs($0.position.x) <= 10000 && abs($0.position.y) <= 10000 }) else {
             throw CADFailure.message("El pliegue excede el límite de coordenadas.")
+        }
+        // A single bend up to 179° cannot reach itself.
+        if second != nil {
+            let edges = profile.vertices.indices.map { ProfileEdge(profile,$0) }
+            for i in edges.indices {
+                for j in edges.indices.dropFirst(i+2) where profile.next(j) != i && edges[i].touches(edges[j]) {
+                    throw CADFailure.message("Los tramos de chapa se cruzan o se tocan. Cambia longitudes, giros o sentidos.")
+                }
+            }
         }
         return profile
     }
 
-    func flatDXF() throws -> Data {
+    // Cutting perimeter in mm, counterclockwise. The last point joins the first.
+    func flatOutline() throws -> [SIMD2<Double>] {
         _ = try profile()
-        let l = flatLength, w = width
-        return TechnicalDrawing.dxf(lines:[
-            FXLine(x1:0,y1:0,x2:l,y2:0,hidden:0), FXLine(x1:l,y1:0,x2:l,y2:w,hidden:0),
-            FXLine(x1:l,y1:w,x2:0,y2:w,hidden:0), FXLine(x1:0,y1:w,x2:0,y2:0,hidden:0)
-        ],layer:"CORTE")
+        let l = flatLength
+        return [[0,0],[l,0],[l,width],[0,width]]
+    }
+
+    func flatDXF() throws -> Data {
+        let points = try flatOutline()
+        return TechnicalDrawing.dxf(lines:zip(points,points.dropFirst() + points.prefix(1)).map { p,q in
+            FXLine(x1:p.x,y1:p.y,x2:q.x,y2:q.y,hidden:0)
+        },layer:"CORTE")
+    }
+}
+
+// Straight or circular side (under 180°) of a profile.
+private struct ProfileEdge {
+    let a, b: SIMD2<Double>
+    var arc: (center: SIMD2<Double>, radius: Double, middle: SIMD2<Double>, half: Double)?
+
+    init(_ profile: PolygonSketch, _ i: Int) {
+        a = profile.vertices[i].position
+        b = profile.vertices[profile.next(i)].position
+        guard let degrees = profile.vertices[i].arcDegrees else { return }
+        let half = degrees * .pi/360, chord = length(b-a)
+        let left = SIMD2(a.y-b.y,b.x-a.x)/chord
+        arc = ((a+b)/2 + left*(chord/2/tan(half)), chord/2/sin(abs(half)), half > 0 ? -left : left, abs(half))
+    }
+
+    func closest(_ p: SIMD2<Double>) -> SIMD2<Double> {
+        guard let arc else { return a + (b-a)*min(max(dot(p-a,b-a)/length_squared(b-a),0),1) }
+        let v = p - arc.center
+        if dot(v,arc.middle) > length(v)*cos(arc.half) { return arc.center + normalize(v)*arc.radius }
+        return length(p-a) < length(p-b) ? a : b
+    }
+
+    // The nearest points are always at an end, at a crossing or on the common normal.
+    func touches(_ other: ProfileEdge) -> Bool {
+        var candidates = [a,b,other.a,other.b]
+        func cross(_ u: SIMD2<Double>, _ v: SIMD2<Double>) -> Double { u.x*v.y - u.y*v.x }
+        // Crossings with a circle, or the point of the line closest to it.
+        func add(_ foot: SIMD2<Double>, _ along: SIMD2<Double>, _ squared: Double) {
+            let reach = along*max(squared,0).squareRoot()
+            candidates += [foot+reach,foot-reach]
+        }
+        if let arc, let second = other.arc {
+            let delta = second.center - arc.center, gap = length(delta)
+            if gap > 0 {
+                let u = delta/gap, x = (gap*gap + arc.radius*arc.radius - second.radius*second.radius)/(2*gap)
+                add(arc.center + x*u,[-u.y,u.x],arc.radius*arc.radius - x*x)
+            }
+        } else if let circle = arc ?? other.arc {
+            let line = arc == nil ? self : other
+            let u = normalize(line.b-line.a)
+            let foot = line.a + u*dot(circle.center-line.a,u)
+            add(foot,u,circle.radius*circle.radius - length_squared(circle.center-foot))
+        } else {
+            let u = b-a, v = other.b-other.a, d = cross(u,v)
+            if d != 0 { candidates.append(a + u*(cross(other.a-a,v)/d)) }
+        }
+        return candidates.contains {
+            let p = closest($0)
+            return length(p-other.closest(p)) < 1e-6
+        }
+    }
+}
+
+struct SheetBendEditor: View {
+    @Binding var bend: SheetBend
+
+    private func field(_ title: String, _ value: Binding<Double>) -> some View {
+        LabeledContent(title) { TextField(title,value:value,format:.number).labelsHidden().frame(width:72) }
+    }
+
+    private func direction(_ down: Binding<Bool>) -> some View {
+        Picker("Sentido",selection:down) {
+            Text("Arriba").tag(false)
+            Text("Abajo").tag(true)
+        }.pickerStyle(.segmented)
+    }
+
+    var body: some View {
+        Text("Tramos rectos hasta las tangencias, en mm.").font(.caption)
+        field("Tramo A",$bend.a)
+        field("Tramo B",$bend.b)
+        field("Ancho",$bend.width)
+        field("Espesor",$bend.thickness)
+        field("Radio interior",$bend.radius)
+        field("Giro (°)",Binding(get:{ bend.degrees },set:{ bend.angle = $0 }))
+        Text("Giro desde la chapa plana · 1° a 179°").font(.caption)
+        direction(Binding(get:{ bend.down ?? false },set:{ bend.down = $0 }))
+        field("Factor K",$bend.k)
+        Toggle("Segundo pliegue",isOn:Binding(get:{ bend.second != nil },set:{ bend.second = $0 ? SheetFold() : nil }))
+        if let current = bend.second {
+            // A field that commits while being removed must neither trap nor bring the bend back.
+            let second = Binding(get:{ bend.second ?? current },set:{ if bend.second != nil { bend.second = $0 } })
+            field("Tramo C",second.length)
+            field("Radio interior 2",second.radius)
+            field("Giro 2 (°)",second.degrees)
+            direction(second.down)
+            field("Factor K 2",second.k)
+        }
+        switch Result(catching:{ try bend.profile() }) {
+        case .success:
+            Text("Desarrollo · \(bend.flatLength.formatted()) × \(bend.width.formatted()) mm")
+            Text("Centro de pliegue a \(bend.foldCenters.map { $0.formatted() + " mm" }.joined(separator:" y ")) desde A. Verifica K con tu proceso.").font(.caption)
+        case .failure(let error):
+            Text(error.localizedDescription).font(.caption).foregroundStyle(.red)
+        }
     }
 }
 
