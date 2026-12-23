@@ -162,7 +162,7 @@ struct Feature: Codable, Identifiable {
 }
 
 struct Project: Codable {
-    static let currentVersion = 3
+    static let currentVersion = 4 // 4 adds materials, which older builds would drop on save
     var schemaVersion = Self.currentVersion
     var documentId = UUID()
     var units = "mm"

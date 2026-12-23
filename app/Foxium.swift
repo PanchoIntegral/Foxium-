@@ -868,6 +868,8 @@ struct WorkspaceView: View {
                         })) {
                             ForEach(Finish.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
+                        MaterialEditor(feature: feature, current: body.material) { store.apply($0) }
+                            .id("material-\(feature.id)-\(store.revision)")
                         LabeledContent("Deflexión STL (mm)") {
                             TextField("Deflexión", value: $deflection, format: .number)
                                 .labelsHidden().frame(width: 72)

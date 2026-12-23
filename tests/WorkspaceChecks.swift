@@ -480,7 +480,7 @@ struct WorkspaceChecks {
             fatalError("Curved face accepted")
         } catch {}
         var legacyProject = Project(features: [box])
-        for version in [1,2] {
+        for version in [1,2,3] {
             legacyProject.schemaVersion = version
             let restored = try Kernel.bodies(legacyProject)
             precondition(restored.count == 1)
