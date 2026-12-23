@@ -10,6 +10,7 @@ add_library(FoxiumEngine STATIC
     src/mesh.cpp
     src/io.cpp
     src/drawing.cpp
+    src/surfaces.cpp
 )
 target_compile_features(FoxiumEngine PUBLIC cxx_std_20)
 target_include_directories(FoxiumEngine PUBLIC include PRIVATE "${OpenCASCADE_INCLUDE_DIR}")
