@@ -66,6 +66,8 @@ Sustituye los campos entre corchetes. Usa una sesión por ficha.
 
 **Con tres agentes de desarrollo**, asigna A, B y C. Después reparte D, E y F. G puede empezar en cuanto pase D. Con dos agentes, empieza con A y C, continúa con D y B y deja E, F y G para la siguiente ronda. Los números de fase identifican áreas y no implican que las anteriores estén cerradas.
 
+**Estado al 23 de diciembre de 2026**. Las primeras entregas de A a G están integradas en `main` y pasan la integración completa. Falta la prueba manual de la sección 5. Las fichas siguientes se conservan como referencia de lo acordado. El trabajo pendiente de cada fase está en el [README](README.md#estado-del-desarrollo).
+
 ### A · Materiales físicos
 
 - **Archivos**. `app/Engineering.swift` y las secciones de `Feature`, `Body` y `Kernel.bodies` en `app/Model.swift`. El integrador conecta el inspector de `app/Foxium.swift`.
