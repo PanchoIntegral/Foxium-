@@ -28,7 +28,7 @@ func explosionDirections(_ bodies: [Body]) -> [UUID: SIMD3<Float>] {
 struct ExplodedView: View {
     let bodies: [Body]
     let selected: Set<UUID>
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeSheet) private var dismiss
     @State private var separation = 1.0
     @State private var camera = "Isométrica"
     @State private var action = 1

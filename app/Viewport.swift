@@ -59,6 +59,56 @@ struct Viewport: NSViewRepresentable {
     }
 }
 
+private struct CloseSheet: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
+extension EnvironmentValues {
+    /// SwiftUI's `dismiss` does not reach a `metalSheet`.
+    var closeSheet: () -> Void {
+        get { self[CloseSheet.self] }
+        set { self[CloseSheet.self] = newValue }
+    }
+}
+
+extension View {
+    /// Use instead of `sheet` for content with a MetalViewport: on macOS 27.2 SwiftUI sheets never composite Metal layers.
+    func metalSheet<Content: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) -> some View {
+        background(SheetAnchor(isPresented: isPresented, content: content))
+    }
+}
+
+private struct SheetAnchor<Content: View>: NSViewControllerRepresentable {
+    final class Sheet: NSHostingController<AnyView> {
+        var closed: () -> Void = {}
+        override func viewDidDisappear() {
+            super.viewDidDisappear()
+            closed()
+        }
+    }
+
+    @Binding var isPresented: Bool
+    let content: () -> Content
+
+    func makeNSViewController(context: Context) -> NSViewController {
+        let anchor = NSViewController()
+        anchor.view = NSView()
+        return anchor
+    }
+
+    func updateNSViewController(_ anchor: NSViewController, context: Context) {
+        // Presenting during a SwiftUI update crashes AppKit's display cycle.
+        DispatchQueue.main.async {
+            let open = anchor.presentedViewControllers?.first
+            if isPresented, open == nil, anchor.view.window != nil {
+                let sheet = Sheet(rootView: AnyView(content().environment(\.closeSheet) { isPresented = false }))
+                sheet.closed = { isPresented = false }
+                anchor.presentAsSheet(sheet)
+            } else if !isPresented, let open { anchor.dismiss(open) }
+        }
+    }
+}
+
 final class MetalViewport: MTKView, MTKViewDelegate {
     private struct Batch {
         let body: Body

@@ -791,13 +791,13 @@ struct WorkspaceView: View {
                              title: store.location?.deletingPathExtension().lastPathComponent ?? "Pieza sin título")
             }
         }
-        .sheet(isPresented: $simulating) {
+        .metalSheet(isPresented: $simulating) {
             Simulation(bodies: store.bodies)
         }
-        .sheet(isPresented: $exploding) {
+        .metalSheet(isPresented: $exploding) {
             ExplodedView(bodies: store.bodies, selected: Set(store.selectionIDs))
         }
-        .sheet(isPresented: $surfacing) { SurfacePreview() }
+        .metalSheet(isPresented: $surfacing) { SurfacePreview() }
         .sheet(isPresented: $milling) {
             if case .bend(let bend) = selection?.operation { ToolpathPreview(bend: bend) }
         }

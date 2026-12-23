@@ -53,7 +53,7 @@ struct CameraMenu: View {
 
 struct Simulation: View {
     let bodies: [Body]
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeSheet) private var dismiss
     @State private var clock = Playback()
     @State private var camera: String
 

@@ -1312,7 +1312,49 @@ struct WorkspaceChecks {
             }
         }
         window.close()
+        try await checkMetalSheet()
         print("Open NURBS surface: flat and raised nets, release, rejection, sheet and two-sided drawing passed.")
+    }
+
+    /// Reads the pixels on screen: a drawable is painted even when its sheet never shows it.
+    @MainActor
+    static func checkMetalSheet() async throws {
+        final class Flag: ObservableObject { @Published var on = false }
+        struct Root: View {
+            @ObservedObject var flag: Flag
+            var body: some View { Color.gray.metalSheet(isPresented: $flag.on) { SurfacePreview() } }
+        }
+        typealias Capture = @convention(c) (CGRect,UInt32,UInt32,UInt32) -> Unmanaged<CGImage>?
+        let capture = dlsym(UnsafeMutableRawPointer(bitPattern: -2),"CGWindowListCreateImage").map { unsafeBitCast($0,to: Capture.self) }
+        func green(_ window: NSWindow) -> Bool? {
+            guard let image = capture?(.null,8,UInt32(window.windowNumber),1)?.takeRetainedValue() else { return nil }
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            guard let color = bitmap.colorAt(x: bitmap.pixelsWide/2,y: bitmap.pixelsHigh*7/20)?.usingColorSpace(.deviceRGB) else { return nil }
+            return color.greenComponent > 0.4 && color.greenComponent > color.redComponent+0.1
+        }
+        let flag = Flag()
+        let window = NSWindow(contentRect: CGRect(x: 0,y: 0,width: 900,height: 700),styleMask: .titled,backing: .buffered,defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Root(flag: flag))
+        window.orderFront(nil)
+        for _ in 0..<2 {
+            flag.on = true
+            for _ in 0..<300 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(10)) }
+            guard let sheet = window.attachedSheet else { fatalError("The Metal sheet did not open") }
+            var shown = green(sheet)
+            for _ in 0..<100 where shown == false {
+                try await Task.sleep(for: .milliseconds(50))
+                shown = green(sheet)
+            }
+            if shown == nil { print("Metal sheet: screen capture unavailable, pixels not checked.") }
+            precondition(shown != false,"The Metal sheet is empty on screen")
+            let escape = NSEvent.keyEvent(with: .keyDown,location: .zero,modifierFlags: [],timestamp: 0,windowNumber: sheet.windowNumber,
+                                          context: nil,characters: "\u{1b}",charactersIgnoringModifiers: "\u{1b}",isARepeat: false,keyCode: 53)!
+            precondition(sheet.performKeyEquivalent(with: escape))
+            for _ in 0..<300 where window.attachedSheet != nil || flag.on { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(window.attachedSheet == nil && !flag.on,"The Metal sheet did not close")
+        }
+        window.close()
     }
 
     @MainActor

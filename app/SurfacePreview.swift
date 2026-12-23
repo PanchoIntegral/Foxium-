@@ -72,7 +72,7 @@ private struct SurfaceViewport: NSViewRepresentable {
 
 struct SurfacePreview: View {
     private static let spacing = 20.0
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.closeSheet) private var dismiss
     @State private var rows = 4
     @State private var columns = 4
     @State private var heights = Array(repeating: Array(repeating: 0.0,count: 16),count: 16)
