@@ -677,6 +677,7 @@ struct WorkspaceChecks {
         try checkAdvanced()
         try checkMachining()
         try await checkPolygon()
+        try checkBars()
         try await checkModeling()
         try await checkDetails()
         try await checkDocuments()
@@ -1097,6 +1098,98 @@ struct WorkspaceChecks {
             } catch {}
         }
         print("Materials, inheritance, mass, CSV, undo, reopen and validation passed.")
+    }
+
+    @MainActor
+    static func checkBars() throws {
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a-b) <= 1e-9*max(abs(a),abs(b),1e-3) }
+        func rejects(_ bar: BarAnalysis, _ text: String) {
+            for calculate in [bar.solve,bar.reference] {
+                do {
+                    _ = try calculate()
+                    fatalError("Invalid bar accepted: \(text)")
+                } catch { precondition(error.localizedDescription.contains(text),error.localizedDescription) }
+            }
+        }
+        precondition(BarAnalysis.megapascals(200) == 200_000)
+        precondition(BarAnalysis.scope.contains("1D axial"))
+
+        // Acceptance: 10 MPa, 0.005 mm and -1000 N, with the material and section of a real body.
+        let steel = PhysicalMaterial(name:"Acero",density:7.85,youngModulus:200)
+        let box = Feature(operation:.box(10,10,100),material:steel)
+        let project = Project(features:[box]), part = try Kernel.bodies(project)[0]
+        let bar = BarAnalysis(feature:box,material:part.material)
+        let report = PartsReport(project:project,parts:[part]).tension(box.id,force:1000,modulusGPa:200)!
+        for count in [1,10,1000] {
+            var bar = bar
+            bar.elements = count
+            for result in [try bar.solve(),try bar.reference()] {
+                precondition(result.nodes.count == count+1 && result.elements.count == count)
+                precondition(result.elements.allSatisfy { near($0.stress,10) && near($0.stress,report.stress) })
+                precondition(near(result.nodes[count].displacement,0.005) && near(result.nodes[count].displacement,report.extensionMM))
+                precondition(near(result.nodes[0].reaction!,-1000) && result.nodes[count].reaction == nil)
+            }
+        }
+
+        // Both ends fixed, 1000 N at 30 of 100 mm: reactions -700 and -300 N, stresses 7 and -3 MPa.
+        var held = bar
+        held.fixedEnd = true
+        held.loads = [BarLoad(position:30,force:1000)]
+        for result in [try held.solve(),try held.reference()] {
+            precondition(near(result.nodes[0].reaction!,-700) && near(result.nodes[10].reaction!,-300))
+            precondition(near(result.nodes[3].displacement,0.00105) && result.nodes[10].displacement.magnitude < 1e-12)
+            precondition(result.elements.allSatisfy { near($0.stress,$0.id < 3 ? 7 : -3) })
+        }
+
+        // Every support, several loads (also on supports) and extreme scales against the closed form.
+        for (start,end) in [(true,false),(false,true),(true,true)] {
+            for scale in [1e-6,1,1e6] {
+                var mixed = bar
+                mixed.fixedStart = start
+                mixed.fixedEnd = end
+                mixed.length = 100*scale
+                mixed.youngGPa = 200*scale
+                mixed.loads = [(0,50),(30,1000),(30,-200),(70,-400),(100,250)].map { BarLoad(position:$0.0*scale,force:$0.1) }
+                let fem = try mixed.solve(), exact = try mixed.reference()
+                let largest = exact.nodes.map { abs($0.displacement) }.max()!
+                for (a,b) in zip(fem.nodes,exact.nodes) {
+                    precondition(abs(a.displacement-b.displacement) <= 1e-9*largest)
+                    precondition((a.reaction == nil) == (b.reaction == nil) && near(a.reaction ?? 0,b.reaction ?? 0))
+                }
+                precondition(zip(fem.elements,exact.elements).allSatisfy { near($0.stress,$1.stress) })
+                precondition(near(fem.nodes.compactMap(\.reaction).reduce(0,+),-700))
+                mixed.fixedStart = false
+                mixed.fixedEnd = false
+                for count in [1,10,1000] {
+                    mixed.elements = count
+                    if count == 1 { mixed.loads = [] }
+                    rejects(mixed,"no tiene apoyo")
+                }
+            }
+        }
+
+        func changed(_ edit: (inout BarAnalysis) -> Void) -> BarAnalysis { var next = bar; edit(&next); return next }
+        for bad in [nil,0,-1,.nan,.infinity] as [Double?] {
+            rejects(changed { $0.length = bad },"longitud")
+            rejects(changed { $0.area = bad },"área")
+            rejects(changed { $0.youngGPa = bad },"módulo de Young")
+        }
+        rejects(BarAnalysis(feature:box,material:PhysicalMaterial(name:"Sin módulo",density:1)),"Falta el módulo")
+        for bad in [nil,.nan,.infinity] as [Double?] {
+            rejects(changed { $0.loads[0].force = bad },"finito")
+            rejects(changed { $0.loads[0].position = bad },"entre 0")
+        }
+        for bad in [-1,101.0] { rejects(changed { $0.loads[0].position = bad },"entre 0") }
+        rejects(changed { $0.loads[0].position = 35 },"no coincide con un nodo")
+        for bad in [0,-1,1001] { rejects(changed { $0.elements = bad },"1000 elementos") }
+        rejects(changed { $0.loads[0].force = 1e308; $0.area = 1e-300 },"fuera del rango")
+
+        // Only unmodified boxes and cylinders provide a section.
+        let rod = BarAnalysis(feature:Feature(operation:.cylinder(5,40)),material:nil)
+        precondition(near(rod.area!,25 * .pi) && rod.length == 40 && rod.youngGPa == nil)
+        let moved = BarAnalysis(feature:Feature(operation:.transform(box.id,Placement(x:1))),material:steel)
+        precondition(moved.area == nil && moved.length == nil && moved.youngGPa == 200)
+        print("1D bar elements, supports, reactions and analytic reference passed.")
     }
 
     @MainActor
