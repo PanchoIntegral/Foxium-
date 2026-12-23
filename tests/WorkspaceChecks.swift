@@ -498,6 +498,7 @@ struct WorkspaceChecks {
             precondition(sheet.string?.contains(paper.rawValue) == true)
         }
         try checkEngineering()
+        try await checkMaterials()
         try await checkTransmission()
         try await checkMechanisms()
         try checkAdvanced()
@@ -634,6 +635,133 @@ struct WorkspaceChecks {
         }
         print("Workspace, MCP revisions, revocation, parameter edit and printability passed.")
     }
+    @MainActor
+    static func checkMaterials() async throws {
+        func near(_ a: Double, _ b: Double) -> Bool { abs(a-b) < 1e-6 }
+        func report(_ project: Project) throws -> PartsReport {
+            PartsReport(project:project,parts:try Kernel.bodies(project))
+        }
+        let light = PhysicalMaterial(name:"Ligero, \"A\"\r\nlote 2",density:2,youngModulus:70)
+        let heavy = PhysicalMaterial(name:"Denso",density:8)
+        let store = Workspace()
+        func apply(_ feature: Feature) async throws {
+            store.apply(feature)
+            while store.busy { try await Task.sleep(for:.milliseconds(10)) }
+            precondition(store.issue == nil,store.issue ?? "")
+        }
+        func history(back: Bool) async throws {
+            store.moveHistory(back:back)
+            while store.busy { try await Task.sleep(for:.milliseconds(10)) }
+        }
+
+        // Two 10 mm cubes, centers X 5 and 25. The copy starts with the inherited material.
+        var cube = Feature(operation:.box(10,10,10),finish:.copper)
+        var copy = Feature(operation:.transform(cube.id,Placement(x:20,copy:true)))
+        try await apply(cube)
+        try await apply(copy)
+        cube.material = light
+        try await apply(cube)
+        precondition(store.bodies.allSatisfy { $0.material == light && $0.finish == .copper })
+        copy.material = heavy
+        try await apply(copy)
+        precondition(store.bodies.map(\.material) == [light,heavy])
+        try await history(back:true)
+        precondition(store.bodies.map(\.material) == [light,light])
+        try await history(back:false)
+        precondition(store.bodies.map(\.material) == [light,heavy])
+
+        // Save and reopen through the real document path.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+        defer { try? FileManager.default.removeItem(at:folder) }
+        let file = folder.appendingPathComponent("material.foxium")
+        store.save(to:file)
+        while store.busy { try await Task.sleep(for:.milliseconds(10)) }
+        let reopened = Workspace()
+        func open(_ url: URL) async throws {
+            reopened.open(from:url)
+            while reopened.busy { try await Task.sleep(for:.milliseconds(10)) }
+        }
+        try await open(file)
+        precondition(reopened.issue == nil && reopened.bodies.map(\.material) == [light,heavy])
+
+        let assembly = PartsReport(project:reopened.project,parts:reopened.bodies)
+        // The uniform value is ignored when every part has a material, even if invalid.
+        let totals = assembly.totals(uniform:.nan)!
+        precondition(!assembly.needsEstimate && near(totals.mass,10) && length(totals.center-[21,5,5]) < 1e-6)
+        precondition(near(assembly.mass(assembly.parts[0],uniform:.nan),2) && near(assembly.mass(assembly.parts[1],uniform:.nan),8))
+        let csv = String(decoding:assembly.csv(density:.nan),as:UTF8.self)
+        precondition(csv.contains(",\"Ligero, \"\"A\"\"\r\nlote 2\",Material\r\n") && csv.contains(",\"Denso\",Material\r\n"))
+        for part in assembly.parts {
+            precondition(csv.contains(",\(part.material!.density),\(assembly.mass(part,uniform:.nan)),"))
+        }
+        let load = assembly.tension(cube.id,force:1000,modulusGPa:assembly.parts[0].material!.youngModulus!)!
+        precondition(near(load.stress,10) && near(load.extensionMM,10.0/70000*10))
+
+        cube.material = PhysicalMaterial(name:"Otro",density:3)
+        try await apply(cube)
+        precondition(store.bodies.map { $0.material?.density } == [3,8])
+
+        // Mixed assembly: only the part without material uses the uniform estimate.
+        cube.material = nil
+        let other = Feature(operation:.transform(cube.id,Placement(x:20,copy:true)),material:heavy)
+        let mixed = try report(Project(features:[cube,other]))
+        precondition(mixed.needsEstimate && near(mixed.totals(uniform:2)!.mass,10) && near(mixed.totals(uniform:2)!.center.x,21))
+        for bad in [0,-1,Double.nan,.infinity] { precondition(mixed.totals(uniform:bad) == nil) }
+        precondition(String(decoding:mixed.csv(density:2),as:UTF8.self).contains(",\"\",Estimación uniforme\r\n"))
+
+        // Later operations keep the material. A union keeps it only when both bodies share it.
+        cube.material = light
+        let anchor = Feature(operation:.box(5,5,5),material:heavy)
+        for operation in [Operation.mirror(cube.id,.yz,-5), .hole(cube.id,.xy,5,5,2), .press(cube.id,6,2),
+                          .detail(cube.id,Detail(kind:.chamfer,face:0,edge:0),1), .mate(anchor.id,cube.id,.x,1),
+                          .joint(anchor.id,cube.id,Joint(kind:.hinge,referenceCenter:[5,5,5])), .transform(cube.id,Placement(z:5,degrees:30))] {
+            let result = Feature(operation:operation)
+            let bodies = try Kernel.bodies(Project(features:[cube,anchor,result]))
+            precondition(bodies.first { $0.id == result.id }!.material == light,result.title)
+            precondition(bodies.first { $0.id == anchor.id }!.material == heavy)
+        }
+        for tool in [light,heavy,nil] {
+            let block = Feature(operation:.box(5,5,20),material:tool)
+            func result(_ operation: Operation) throws -> PhysicalMaterial? {
+                try Kernel.bodies(Project(features:[cube,block,Feature(operation:operation)]))[0].material
+            }
+            let cut = try result(.cut(cube.id,block.id)), common = try result(.common(cube.id,block.id))
+            let fused = try result(.fuse(cube.id,block.id))
+            precondition(cut == light && common == light && fused == (tool == light ? light : nil))
+        }
+
+        // Documents from before materials have no such key.
+        let old = Data("""
+        {"schemaVersion":3,"documentId":"\(UUID())","units":"mm","features":[
+        {"id":"\(UUID())","operation":{"box":{"_0":10,"_1":10,"_2":10}},"finish":"Cobre"}]}
+        """.utf8)
+        let oldFile = folder.appendingPathComponent("old.foxium")
+        try old.write(to:oldFile)
+        try await open(oldFile)
+        precondition(reopened.issue == nil && reopened.bodies.count == 1 && reopened.bodies[0].material == nil)
+        let encoded = String(decoding:try JSONEncoder().encode(reopened.project),as:UTF8.self)
+        precondition(!encoded.contains("material"))
+
+        for (density,modulus) in [("0","70"),("-2","70"),("1e999","70"),("2","0"),("2","-1")] {
+            let text = String(decoding:old,as:UTF8.self).replacingOccurrences(of:"\"finish\"",
+                with:"\"material\":{\"name\":\"X\",\"density\":\(density),\"youngModulus\":\(modulus)},\"finish\"")
+            let bad = folder.appendingPathComponent("bad.foxium")
+            try Data(text.utf8).write(to:bad)
+            reopened.issue = nil
+            let revision = reopened.revision
+            try await open(bad)
+            precondition(reopened.issue != nil && reopened.revision == revision,"Accepted \(density), \(modulus)")
+        }
+        for bad in [0,-1,Double.nan,.infinity] {
+            do {
+                try PhysicalMaterial(name:"X",density:bad).validate()
+                fatalError("Invalid density accepted")
+            } catch {}
+        }
+        print("Materials, inheritance, mass, CSV, undo, reopen and validation passed.")
+    }
+
     @MainActor
     static func checkPolygon() async throws {
         var profile = PolygonSketch(vertices: [
