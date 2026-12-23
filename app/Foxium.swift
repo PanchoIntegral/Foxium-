@@ -617,6 +617,7 @@ struct WorkspaceView: View {
     @State private var simulating = false
     @State private var exploding = false
     @State private var milling = false
+    @State private var analyzingBar = false
     @State private var faceTriangles: [SIMD2<Double>] = []
     @State private var polygonEditor: Feature?
     @State private var camera = "Isométrica"
@@ -797,6 +798,11 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $milling) {
             if case .bend(let bend) = selection?.operation { ToolpathPreview(bend: bend) }
+        }
+        .sheet(isPresented: $analyzingBar) {
+            if let feature = selection, let part = bodySelection {
+                BarAnalysisView(feature: feature, material: part.material)
+            }
         }
         .sheet(isPresented: $assistant) {
             AssistantSheet(bodyID: store.selectionIDs.count == 1 ? bodySelection?.id : nil) { feature in
@@ -994,6 +1000,8 @@ struct WorkspaceView: View {
                 Button("Análisis del cuerpo seleccionado…") {
                     if let part = bodySelection { partsReport = PartsReport(project:store.project,parts:[part]) }
                 }.disabled(bodySelection == nil || store.selectionIDs.count != 1 || store.busy)
+                Button("Análisis de barra 1D…") { analyzingBar = true }
+                    .disabled(bodySelection == nil || store.selectionIDs.count != 1 || store.busy)
                 Button("Simular mecanismo…") { simulating = true }
                     .disabled(!canSimulate)
                 Button("Vista explosionada…") { exploding = true }
