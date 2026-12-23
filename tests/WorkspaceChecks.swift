@@ -229,6 +229,90 @@ struct WorkspaceChecks {
     }
 
     @MainActor
+    static func checkExplosion() async throws {
+        precondition(explosionDirections([]).isEmpty)
+        let base = Feature(operation: .box(30,20,10))
+        let core = Feature(operation: .box(10,10,30)), centered = Feature(operation: .transform(core.id,Placement(x:10,y:5,z:-10)))
+        let side = Feature(operation: .box(10,10,10)), aside = Feature(operation: .transform(side.id,Placement(x:40)))
+        let store = Workspace()
+        for item in [base,core,centered,side,aside] {
+            store.apply(item)
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(store.issue == nil)
+        }
+        let bodies = store.bodies
+        precondition(bodies.count == 3)
+        let single = explosionDirections([bodies[0]])
+        precondition(single == [bodies[0].id: .zero])
+        let directions = explosionDirections(bodies)
+        precondition(directions == explosionDirections(bodies.reversed()))
+        precondition(Set(directions.values.map { normalize($0) }).count == 3)
+        // Several coincident bodies still get one direction each.
+        let stack = try Kernel.bodies(Project(features: (0..<9).map { _ in Feature(operation: .box(10,10,10)) }))
+        let fan = explosionDirections(stack).values.map { normalize($0) }
+        for i in fan.indices { for j in 0..<i { precondition(distance(fan[i],fan[j]) > 0.1) } }
+
+        func state() throws -> [Data] {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return try [encoder.encode(store.project)] + bodies.map {
+                try Kernel.export(store.project,body: $0.id,stl: true,deflection: 0.05)
+            }
+        }
+        store.select([bodies[1].id])
+        let before = try state(), overlap = try Kernel.overlap(store.project,bodies[0].id,bodies[1].id)
+        let revision = store.revision, selection = store.selectionIDs, dirty = store.dirty
+        precondition(abs(overlap-1000) < 0.001)
+
+        let view = MetalViewport()
+        view.frame = CGRect(x: 0,y: 0,width: 640,height: 480)
+        let window = NSWindow(contentRect: view.bounds,styleMask: .borderless,backing: .buffered,defer: false)
+        window.contentView = view
+        view.load(bodies)
+        view.selected = Set(selection)
+        view.orient("Frontal")
+        let center = view.overlay.center, scale = view.overlay.scale
+        var picked: (UUID?,UInt32?,UInt32?)?
+        view.pick = { id,face,edge,_ in picked = (id,face,edge) }
+        func click(_ p: SIMD3<Float>, _ flags: NSEvent.ModifierFlags = []) {
+            let o = view.overlay, q = p-o.center
+            let ndc = SIMD2(dot(q,o.right),dot(q,o.up))*o.scale + 1
+            let point = view.convert(CGPoint(x: CGFloat(ndc.x)*320,y: CGFloat(ndc.y)*240),to: nil)
+            picked = nil
+            for kind in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: kind,location: point,modifierFlags: flags,timestamp: 0,
+                    windowNumber: window.windowNumber,context: nil,eventNumber: 1,clickCount: 1,pressure: 1)!
+                kind == .leftMouseDown ? view.mouseDown(with: event) : view.mouseUp(with: event)
+            }
+        }
+        view.offsets = directions.mapValues { $0*1.5 }
+        view.redraw()
+        precondition(view.overlay.scale.x < scale.x,"The frame must grow with the assembly")
+        for body in bodies {
+            let shift = directions[body.id]!*1.5
+            click((body.minimum+body.maximum)/2 + shift)
+            precondition(picked?.0 == body.id && picked?.1 != nil)
+            let corner = SIMD3(body.minimum.x+0.05,body.minimum.y,(body.minimum.z+body.maximum.z)/2)
+            click(corner + shift,.option)
+            precondition(picked?.0 == body.id && picked?.2 != nil && picked?.2 == body.nearestEdge(to: corner,within: 1))
+        }
+        view.draw(in: view)
+        view.offsets = directions.mapValues { $0*0 }
+        view.redraw()
+        precondition(view.offsets.values.allSatisfy { $0 == .zero })
+        precondition(view.overlay.center == center && view.overlay.scale == scale)
+        view.load([])
+        view.offsets = [:]
+        view.orient("Ajustar")
+
+        let after = try state(), sameOverlap = try Kernel.overlap(store.project,bodies[0].id,bodies[1].id)
+        precondition(before == after && overlap == sameOverlap)
+        precondition(store.revision == revision && store.selectionIDs == selection && store.dirty == dirty && store.canUndo && !store.canRedo)
+        precondition(zip(store.bodies,bodies).allSatisfy { $0.volume == $1.volume && $0.minimum == $1.minimum && $0.maximum == $1.maximum })
+        print("Exploded view offsets, picking, framing and unchanged document passed.")
+    }
+
+    @MainActor
     static func checkHandles(_ view: MetalViewport, body: Body) {
         let window = NSWindow(contentRect: view.bounds,styleMask: .borderless,backing: .buffered,defer: false)
         window.contentView = view
@@ -500,6 +584,7 @@ struct WorkspaceChecks {
         try checkEngineering()
         try await checkTransmission()
         try await checkMechanisms()
+        try await checkExplosion()
         try checkAdvanced()
         try checkMachining()
         try await checkPolygon()

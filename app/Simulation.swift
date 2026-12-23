@@ -1,11 +1,13 @@
 import SwiftUI
 import MetalKit
 
-private struct MotionViewport: NSViewRepresentable {
+struct MotionViewport: NSViewRepresentable {
     let bodies: [Body]
-    let playback: Playback
+    let playback: Playback?
     let camera: String
     let action: Int
+    var selected = Set<UUID>()
+    var offsets: [UUID: SIMD3<Float>] = [:]
 
     func makeNSView(context: Context) -> MetalViewport {
         let view = MetalViewport()
@@ -22,14 +24,30 @@ private struct MotionViewport: NSViewRepresentable {
             view.orient(camera)
         }
         view.playback = playback
-        view.enableSetNeedsDisplay = !playback.playing
-        view.isPaused = !playback.playing
-        if !playback.playing { view.redraw() }
+        view.selected = selected
+        view.offsets = offsets
+        let playing = playback?.playing == true
+        view.enableSetNeedsDisplay = !playing
+        view.isPaused = !playing
+        if !playing { view.redraw() }
     }
 
     static func dismantleNSView(_ view: MetalViewport, coordinator: ()) {
         view.isPaused = true
         view.playback = nil
+    }
+}
+
+struct CameraMenu: View {
+    @Binding var camera: String
+    @Binding var action: Int
+
+    var body: some View {
+        Menu("Vista") {
+            ForEach(["Ajustar","Isométrica","Superior","Frontal","Lateral"],id: \.self) { preset in
+                Button(preset) { camera = preset; action += 1 }
+            }
+        }.fixedSize()
     }
 }
 
@@ -51,11 +69,7 @@ struct Simulation: View {
             HStack {
                 Label("Simulación cinemática",systemImage:"gearshape.2").font(.headline)
                 Spacer()
-                Menu("Vista") {
-                    ForEach(["Ajustar","Isométrica","Superior","Frontal","Lateral"],id: \.self) { preset in
-                        Button(preset) { camera = preset; action += 1 }
-                    }
-                }.fixedSize()
+                CameraMenu(camera: $camera,action: $action)
                 Button("Cerrar") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack(spacing: 12) {
