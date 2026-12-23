@@ -617,6 +617,7 @@ struct WorkspaceView: View {
     @State private var simulating = false
     @State private var exploding = false
     @State private var milling = false
+    @State private var surfacing = false
     @State private var analyzingBar = false
     @State private var faceTriangles: [SIMD2<Double>] = []
     @State private var polygonEditor: Feature?
@@ -796,6 +797,7 @@ struct WorkspaceView: View {
         .sheet(isPresented: $exploding) {
             ExplodedView(bodies: store.bodies, selected: Set(store.selectionIDs))
         }
+        .sheet(isPresented: $surfacing) { SurfacePreview() }
         .sheet(isPresented: $milling) {
             if case .bend(let bend) = selection?.operation { ToolpathPreview(bend: bend) }
         }
@@ -920,6 +922,8 @@ struct WorkspaceView: View {
             .disabled(store.busy)
             Menu("Boceto", systemImage: "pencil.and.ruler") {
                 sketchCommands
+                Divider()
+                Button("Superficie NURBS (vista previa)…") { surfacing = true }
             }
             .disabled(store.busy)
             Button("Extruir", systemImage: "arrow.up.square") {
