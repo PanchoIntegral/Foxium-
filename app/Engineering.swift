@@ -59,13 +59,31 @@ struct PartsReport: Identifiable {
         parts.reduce(SIMD3<Double>.zero) { $0 + $1.centroid * $1.volume } / volume
     }
 
+    var needsEstimate: Bool { parts.contains { $0.material == nil } }
+
+    // The only g/cm³ × mm³ to g conversion. Parts without material use the uniform estimate.
+    func mass(_ part: Body, uniform: Double) -> Double {
+        part.volume * (part.material?.density ?? uniform) / 1000
+    }
+
+    func totals(uniform: Double) -> (mass: Double, center: SIMD3<Double>)? {
+        guard !needsEstimate || uniform > 0 else { return nil }
+        let mass = parts.reduce(0) { $0 + self.mass($1,uniform:uniform) }
+        guard mass.isFinite, mass > 0 else { return nil }
+        return (mass, parts.reduce(SIMD3<Double>.zero) { $0 + $1.centroid * (self.mass($1,uniform:uniform)/mass) })
+    }
+
     func csv(density: Double) -> Data {
-        var rows = ["Posición,Operación,ID,Cantidad,Acabado,X_mm,Y_mm,Z_mm,Volumen_mm3,Densidad_g_cm3,Masa_g"]
+        func quoted(_ text: String) -> String {
+            "\"" + text.replacingOccurrences(of:"\"",with:"\"\"",options:.literal) + "\""
+        }
+        var rows = ["Posición,Operación,ID,Cantidad,Acabado,X_mm,Y_mm,Z_mm,Volumen_mm3,Densidad_g_cm3,Masa_g,Material,Origen_densidad"]
         for (i,part) in parts.enumerated() {
             let d = part.dimensions
-            let values = [d.x,d.y,d.z,part.volume,density,part.volume*density/1000]
-            rows.append("\(i+1),\(name(part)),\(part.id),1,\(part.finish.rawValue)," +
-                        values.map { String($0) }.joined(separator:","))
+            let values = [d.x,d.y,d.z,part.volume,part.material?.density ?? density,mass(part,uniform:density)]
+            rows.append("\(i+1),\(quoted(name(part))),\(part.id),1,\(part.finish.rawValue)," +
+                        values.map { String($0) }.joined(separator:",") +
+                        ",\(quoted(part.material?.name ?? "")),\(part.material == nil ? "Estimación uniforme" : "Material")")
         }
         return Data((rows.joined(separator:"\r\n")+"\r\n").utf8)
     }
@@ -86,20 +104,80 @@ struct PartsReport: Identifiable {
     }
 }
 
+private func value(_ s: String) -> Double { Double(s.replacingOccurrences(of:",",with:".")) ?? .nan }
+
+struct MaterialEditor: View {
+    let feature: Feature
+    let apply: (Feature) -> Void
+    private let current: PhysicalMaterial?
+    @State private var name: String
+    @State private var density: String
+    @State private var modulus: String
+    @State private var issue: String?
+
+    // `current` is the effective material of the body, own or inherited.
+    init(feature: Feature, current: PhysicalMaterial?, apply: @escaping (Feature) -> Void) {
+        self.feature = feature
+        self.current = current
+        self.apply = apply
+        _name = State(initialValue:current?.name ?? "")
+        _density = State(initialValue:current.map { String($0.density) } ?? "")
+        _modulus = State(initialValue:current?.youngModulus.map { String($0) } ?? "")
+    }
+
+    private func assign(_ material: PhysicalMaterial?) {
+        do {
+            try material?.validate()
+            issue = nil
+            var next = feature
+            next.material = material
+            apply(next)
+        } catch { issue = error.localizedDescription }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text("Material físico").font(.headline)
+            Text(current == nil ? "Sin material. La masa se estima con densidad uniforme."
+                 : feature.material == nil ? "Heredado de una operación anterior." : "Asignado a esta pieza.")
+                .font(.caption).foregroundStyle(.secondary)
+            LabeledContent("Nombre") { TextField("Nombre del material",text:$name).labelsHidden() }
+            LabeledContent("Densidad (g/cm³)") { TextField("Densidad",text:$density).labelsHidden().frame(width:72) }
+            LabeledContent("Young (GPa)") {
+                TextField("Módulo de Young",text:$modulus,prompt:Text("Opcional")).labelsHidden().frame(width:72)
+            }
+            HStack {
+                Button("Asignar material") {
+                    assign(PhysicalMaterial(name:name,density:value(density),
+                                            youngModulus:modulus.isEmpty ? nil : value(modulus)))
+                }
+                if feature.material != nil { Button("Quitar") { assign(nil) } }
+            }
+            if let issue { Text(issue).font(.caption).foregroundStyle(.red) }
+            Text("Las copias sin material propio también cambian. El acabado es independiente.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct PartsSheet: View {
     let report: PartsReport
     @Environment(\.dismiss) private var dismiss
     @State private var density = "7.85"
     @State private var force = "1000"
-    @State private var modulus = "200"
+    @State private var modulus: String
     @State private var issue: String?
 
-    private func value(_ s: String) -> Double { Double(s.replacingOccurrences(of:",",with:".")) ?? .nan }
+    init(report: PartsReport) {
+        self.report = report
+        _modulus = State(initialValue:report.parts.first?.material?.youngModulus.map { String($0) } ?? "200")
+    }
+
     private func format(_ x: Double) -> String { x.formatted(.number.precision(.fractionLength(0...6))) }
 
     var body: some View {
         let rho = value(density)
-        let valid = rho > 0 && (report.volume*rho).isFinite
+        let totals = report.totals(uniform:rho)
         let center = report.centroid
         VStack(alignment:.leading,spacing:12) {
             Text("Lista de componentes · \(report.parts.count)").font(.title2)
@@ -107,16 +185,28 @@ struct PartsSheet: View {
                 TableColumn("Operación") { Text(report.name($0)) }
                 TableColumn("Acabado") { Text($0.finish.rawValue) }
                 TableColumn("Volumen (mm³)") { Text(format($0.volume)) }
-                TableColumn("Masa (g)") { Text(valid ? format($0.volume*rho/1000) : "—") }
+                TableColumn("Material") { Text($0.material?.name ?? "Sin material") }
+                TableColumn("Densidad (g/cm³)") { part in
+                    Text(part.material.map { format($0.density) } ?? (totals == nil ? "—" : "≈ \(format(rho))"))
+                }
+                TableColumn("Masa (g)") { part in
+                    Text(totals == nil ? "—" : (part.material == nil ? "≈ " : "") + format(report.mass(part,uniform:rho)))
+                }
             }
             HStack {
-                Text("Densidad uniforme (g/cm³)")
-                TextField("Densidad",text:$density).frame(width:85)
+                if report.needsEstimate {
+                    Text("Densidad uniforme estimada (g/cm³)")
+                    TextField("Densidad",text:$density).frame(width:85)
+                }
                 Spacer()
-                Text(valid ? "Masa total · \(format(report.volume*rho/1000)) g" : "Densidad inválida")
+                Text(totals.map { "Masa total\(report.needsEstimate ? " estimada" : "") · \(format($0.mass)) g" } ?? "Densidad inválida")
             }
             Text("Centro de volumen XYZ (mm) · \(format(center.x)), \(format(center.y)), \(format(center.z))")
-            Text("Con densidad uniforme coincide con el centro de masa. Se suma cada cuerpo completo, incluso si hay solapamientos. El acabado es visual.").font(.caption)
+            if let mass = totals?.center {
+                Text("Centro de masa\(report.needsEstimate ? " estimado" : "") XYZ (mm) · \(format(mass.x)), \(format(mass.y)), \(format(mass.z))")
+            }
+            Text((report.needsEstimate ? "≈ indica una pieza sin material, calculada con la densidad uniforme. " : "") +
+                 "Se suma cada cuerpo completo, incluso si hay solapamientos. El acabado es visual.").font(.caption)
             if report.parts.count == 1, let part = report.parts.first,
                report.tension(part.id,force:0,modulusGPa:1) != nil {
                 Divider()
@@ -143,8 +233,8 @@ struct PartsSheet: View {
                     guard panel.runModal() == .OK, let url = panel.url else { return }
                     do { try report.csv(density:rho).write(to:url,options:.atomic) }
                     catch { issue = error.localizedDescription }
-                }.disabled(!valid)
+                }.disabled(totals == nil)
             }
-        }.padding().frame(width:670,height:510)
+        }.padding().frame(width:820,height:540)
     }
 }

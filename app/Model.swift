@@ -40,6 +40,25 @@ enum Finish: String, Codable, CaseIterable {
     }
 }
 
+// Physical properties only. Finish stays purely visual.
+struct PhysicalMaterial: Codable, Equatable {
+    var name: String
+    var density: Double // g/cm³
+    var youngModulus: Double? // GPa
+
+    func validate() throws {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CADFailure.message("Escribe el nombre del material.")
+        }
+        guard density.isFinite, density > 0 else {
+            throw CADFailure.message("La densidad del material debe ser un número positivo en g/cm³.")
+        }
+        if let youngModulus, !youngModulus.isFinite || youngModulus <= 0 {
+            throw CADFailure.message("El módulo de Young debe ser un número positivo en GPa.")
+        }
+    }
+}
+
 enum DetailKind: String, Codable {
     case fillet, chamfer, shell
 
@@ -108,6 +127,7 @@ struct Feature: Codable, Identifiable {
     var id = UUID()
     var operation: Operation
     var finish: Finish?
+    var material: PhysicalMaterial?
     var title: String {
         switch operation {
         case .box: "Caja"
@@ -154,6 +174,7 @@ struct Body: Identifiable {
     let vertices: [FXVertex]
     let outlines: [FXVertex]
     let finish: Finish
+    let material: PhysicalMaterial?
     let minimum: SIMD3<Float>
     let maximum: SIMD3<Float>
     let dimensions: SIMD3<Double>
@@ -284,6 +305,7 @@ enum Kernel {
         for feature in project.features {
             do {
                 guard seen.insert(feature.id).inserted else { throw CADFailure.message("Identificador duplicado.") }
+                try feature.material?.validate()
                 var error = FXError()
                 let pointer: OpaquePointer?
                 func center(_ shape: OpaquePointer) throws -> SIMD3<Double> {
@@ -496,16 +518,21 @@ enum Kernel {
     static func bodies(_ project: Project) throws -> [Body] {
         let evaluated = try evaluate(project)
         var finishes: [UUID: Finish] = [:]
+        var materials: [UUID: PhysicalMaterial] = [:]
         for feature in project.features {
-            let inherited: Finish?
+            let source: UUID?
             switch feature.operation {
-            case .polygon(let profile): inherited = profile.support.flatMap { finishes[$0.body] }
+            case .polygon(let profile): source = profile.support?.body
             case .transmission(_,let id,_), .joint(_,let id,_), .press(let id, _, _), .mate(_, let id, _, _), .drill(let id, _), .mirror(let id, _, _), .relief(let id, _, _),
                  .detail(let id, _, _), .transform(let id, _), .hole(let id, _, _, _, _), .cut(let id, _),
-                 .fuse(let id, _), .common(let id, _): inherited = finishes[id]
-            default: inherited = nil
+                 .fuse(let id, _), .common(let id, _): source = id
+            default: source = nil
             }
-            finishes[feature.id] = feature.finish ?? inherited
+            finishes[feature.id] = feature.finish ?? source.flatMap { finishes[$0] }
+            var inherited = source.flatMap { materials[$0] }
+            // A union of different materials has no single density, so it needs an explicit one.
+            if case .fuse(_, let tool) = feature.operation, materials[tool] != inherited { inherited = nil }
+            materials[feature.id] = feature.material ?? inherited
         }
         return try evaluated.visible.map { id in
             guard let shape = evaluated.shapes[id] else { throw CADFailure.message("Cuerpo no disponible.") }
@@ -519,7 +546,7 @@ enum Kernel {
             let high = SIMD3(bounds.max.0, bounds.max.1, bounds.max.2)
             let vertices = Array(UnsafeBufferPointer(start: mesh.vertices, count: mesh.count))
             let outlines = Array(UnsafeBufferPointer(start: mesh.lines, count: mesh.lineCount))
-            return Body(id: id, vertices: vertices, outlines: outlines, finish: finishes[id] ?? .steel,
+            return Body(id: id, vertices: vertices, outlines: outlines, finish: finishes[id] ?? .steel, material: materials[id],
                         minimum: SIMD3<Float>(low), maximum: SIMD3<Float>(high),
                         dimensions: high - low, volume: bounds.volume,
                         centroid: SIMD3(bounds.center.0,bounds.center.1,bounds.center.2), motion: evaluated.motions[id],
