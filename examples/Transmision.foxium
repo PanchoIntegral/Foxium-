@@ -1,0 +1,99 @@
+{
+  "documentId" : "ED7B684E-DE12-45DA-A644-CBE56B959298",
+  "features" : [
+    {
+      "finish" : "Cobre",
+      "id" : "BCC93C2D-FE4B-4C89-98E5-489C2A1C4221",
+      "operation" : {
+        "gear" : {
+          "_0" : {
+            "bore" : 6,
+            "module" : 1.5,
+            "teeth" : 20,
+            "thickness" : 8
+          }
+        }
+      }
+    },
+    {
+      "finish" : "Azul",
+      "id" : "67C96761-2FE8-421F-9104-831251B4EAAB",
+      "operation" : {
+        "gear" : {
+          "_0" : {
+            "bore" : 6,
+            "module" : 1.5,
+            "teeth" : 40,
+            "thickness" : 8
+          }
+        }
+      }
+    },
+    {
+      "id" : "5DE8370E-D616-4257-BCE8-B0B700BDDC97",
+      "operation" : {
+        "transmission" : {
+          "_0" : "BCC93C2D-FE4B-4C89-98E5-489C2A1C4221",
+          "_1" : "67C96761-2FE8-421F-9104-831251B4EAAB",
+          "_2" : 0
+        }
+      }
+    },
+    {
+      "finish" : "Jade",
+      "id" : "37961265-0750-4FEE-824A-1062927DAE66",
+      "operation" : {
+        "gear" : {
+          "_0" : {
+            "bore" : 6,
+            "module" : 1.5,
+            "teeth" : 24,
+            "thickness" : 8
+          }
+        }
+      }
+    },
+    {
+      "id" : "96BE18CA-A5CB-4A6E-8AE9-AA0ADAA7B765",
+      "operation" : {
+        "transmission" : {
+          "_0" : "5DE8370E-D616-4257-BCE8-B0B700BDDC97",
+          "_1" : "37961265-0750-4FEE-824A-1062927DAE66",
+          "_2" : 35
+        }
+      }
+    },
+    {
+      "id" : "B12E1A01-CAAC-4333-BF80-27EDFE8A3F12",
+      "operation" : {
+        "bearing" : {
+          "_0" : {
+            "ball" : 4,
+            "bore" : 8,
+            "count" : 7,
+            "outer" : 22,
+            "width" : 7
+          }
+        }
+      }
+    },
+    {
+      "id" : "1065240D-2A6D-4896-AB80-126B04AE9C25",
+      "operation" : {
+        "transform" : {
+          "_0" : "B12E1A01-CAAC-4333-BF80-27EDFE8A3F12",
+          "_1" : {
+            "axis" : "Z",
+            "copy" : false,
+            "degrees" : 0,
+            "x" : 0,
+            "y" : 33,
+            "z" : 0
+          }
+        }
+      }
+    }
+  ],
+  "schemaVersion" : 3,
+  "units" : "mm"
+}

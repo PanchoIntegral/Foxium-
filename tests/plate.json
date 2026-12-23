@@ -1,0 +1,7 @@
+[
+  {"type":"create_box","resultRef":"plate","widthMm":80,"lengthMm":50,"heightMm":10},
+  {"type":"through_hole","target":"plate","resultRef":"a","xMm":10,"yMm":10,"diameterMm":6,"axis":"+Z"},
+  {"type":"through_hole","target":"a","resultRef":"b","xMm":70,"yMm":10,"diameterMm":6,"axis":"+Z"},
+  {"type":"through_hole","target":"b","resultRef":"c","xMm":70,"yMm":40,"diameterMm":6,"axis":"+Z"},
+  {"type":"through_hole","target":"c","xMm":10,"yMm":40,"diameterMm":6,"axis":"+Z"}
+]

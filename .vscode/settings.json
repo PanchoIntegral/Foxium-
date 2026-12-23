@@ -1,0 +1,10 @@
+{
+    "cmake.sourceDirectory": "${workspaceFolder}/engine",
+    "cmake.buildDirectory": "${workspaceFolder}/build/engine",
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/engine/compile_commands.json",
+    "C_Cpp.default.includePath": [
+        "${workspaceFolder}/engine/include",
+        "/opt/homebrew/opt/opencascade/include/opencascade"
+    ],
+    "C_Cpp.default.cppStandard": "c++20"
+}

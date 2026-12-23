@@ -1,0 +1,958 @@
+import PDFKit
+import AppKit
+import Foundation
+import Metal
+import simd
+
+@main
+struct WorkspaceChecks {
+    @MainActor
+    static func checkEngineering() throws {
+        var path = PolygonSketch(openPath:true,vertices:[
+            SketchVertex(position:[0,0]), SketchVertex(position:[5,0]), SketchVertex(position:[5,2])
+        ])
+        try path.setSegment(1,rule:.equal,length:2)
+        try path.solveRelations()
+        try path.validate()
+        precondition(path.vertices[2].position == [5,5])
+        try path.move(0,to:[-2,0])
+        try path.solveRelations()
+        precondition(length(path.vector(1)) == 7)
+        var chain = PolygonSketch(openPath:true,vertices:[
+            SketchVertex(position:[0,0],lockedLength:5,fixed:true),
+            SketchVertex(position:[3,3],lockedLength:5),
+            SketchVertex(position:[6,0],fixed:true)
+        ])
+        try chain.solveRelations()
+        try chain.validate()
+        precondition(length(chain.vertices[1].position - [3,4]) < 1e-6)
+        let saved = try JSONDecoder().decode(PolygonSketch.self,from:JSONEncoder().encode(chain))
+        precondition(saved == chain)
+        chain.vertices[1].lockedLength = 20
+        let before = chain
+        do {
+            try chain.solveRelations()
+            fatalError("Incompatible lengths accepted")
+        } catch { precondition(chain == before) }
+        var elbow = PolygonSketch(openPath:true,vertices:[
+            SketchVertex(position:[0,0],fixed:true,rule:.horizontal),
+            SketchVertex(position:[5,0],reference:0,lockedLength:7,rule:.perpendicular),
+            SketchVertex(position:[8,3])
+        ])
+        try elbow.solveRelations()
+        try elbow.validate()
+        precondition(length(elbow.vector(1) - [0,7]) < 1e-7)
+        do {
+            try elbow.move(0,to:[1,0])
+            fatalError("Fixed point moved")
+        } catch { precondition(elbow.vertices[0].position == .zero) }
+        print("Fixed points, simultaneous lengths, constraints and rollback passed.")
+        let bend = SheetBend()
+        let f = Feature(operation:.bend(bend))
+        let project = Project(features:[f])
+        let restored = try JSONDecoder().decode(Project.self,from:JSONEncoder().encode(project))
+        let folded = try Kernel.bodies(restored)[0]
+        precondition(length(folded.dimensions - [45,25,30]) < 1e-5)
+        precondition(abs(folded.volume - (120 + 4 * Double.pi)*30) < 1e-4)
+        precondition(abs(bend.flatLength - (60 + 1.9 * Double.pi)) < 1e-8)
+        for angle in [45.0,135.0] {
+            let bent = SheetBend(angle:angle)
+            let piece = Feature(operation:.bend(bent))
+            let solid = try Kernel.bodies(Project(features:[piece]))[0]
+            let radians = angle * Double.pi/180
+            precondition(abs(solid.volume - (120 + 8*radians)*30) < 1e-4)
+            precondition(abs(bent.flatLength - (60 + 3.8*radians)) < 1e-8)
+            let outline = try bent.flatDXF()
+            precondition(String(decoding:outline,as:UTF8.self).contains(String(bent.flatLength)))
+        }
+        do {
+            _ = try SheetBend(angle:180).flatDXF()
+            fatalError("Invalid bend angle accepted")
+        } catch {}
+        let flat = String(decoding:try bend.flatDXF(),as:UTF8.self)
+        precondition(flat.contains(String(bend.flatLength)) && flat.components(separatedBy:"CORTE").count == 5)
+        do {
+            _ = try SheetBend(k:1.1).flatDXF()
+            fatalError("Invalid K accepted")
+        } catch {}
+        let bar = Feature(operation:.box(10,10,100))
+        let copy = Feature(operation:.transform(bar.id,Placement(x:20,copy:true)))
+        let assembly = Project(features:[bar,copy])
+        let report = PartsReport(project:assembly,parts:try Kernel.bodies(assembly))
+        precondition(length(report.centroid - [15,5,50]) < 1e-6)
+        precondition(abs(report.volume-20000) < 1e-5)
+        let csv = String(decoding:report.csv(density:7.85),as:UTF8.self)
+        precondition(csv.contains(bar.id.uuidString) && csv.contains(copy.id.uuidString))
+        let load = report.tension(bar.id,force:1000,modulusGPa:200)!
+        precondition(load.stress == 10 && abs(load.extensionMM-0.005) < 1e-10)
+        precondition(report.tension(copy.id,force:100,modulusGPa:1) == nil)
+        precondition(report.tension(bar.id,force:100,modulusGPa:0) == nil)
+        print("Sketch equality, bend, flat DXF, BOM, centroid and tension passed.")
+    }
+
+    @MainActor
+    static func checkTransmission() async throws {
+        let bearing = Feature(operation: .bearing(Bearing()))
+        let bearingProject = Project(features: [bearing])
+        let ring = try Kernel.bodies(bearingProject)[0]
+        precondition(length(ring.dimensions - [22,22,7]) < 0.001)
+        precondition(ring.isClosedMesh(),"bearing mesh")
+        let ends = ring.raceEnds!
+        precondition(ends.inner > 0 && ends.outer > ends.inner && ends.outer < ring.vertices.count)
+        precondition(ends.outerLine <= ring.outlines.count && ends.innerLine < ends.outerLine)
+        let inner = ring.motion!.matrix(turns:0.25,innerRace:true)
+        precondition(length(inner.columns.0 - SIMD4<Float>(0,1,0,0)) < 0.001)
+        for stl in [false,true] {
+            let bytes = try Kernel.export(bearingProject,body: bearing.id,stl: stl,deflection: 0.05)
+            precondition(bytes.count > 1000)
+        }
+        let a = Feature(operation: .gear(SpurGear(teeth: 20,module: 1)))
+        let b = Feature(operation: .gear(SpurGear(teeth: 40,module: 1)))
+        let c = Feature(operation: .gear(SpurGear(teeth: 25,module: 1)))
+        let drive = Feature(operation: .transmission(a.id,b.id,0))
+        let output = Feature(operation: .transmission(drive.id,c.id,90))
+        let project = Project(features: [a,b,c,drive,output])
+        let data = try JSONEncoder().encode(project)
+        let restored = try JSONDecoder().decode(Project.self,from:data)
+        let bodies = try Kernel.bodies(restored)
+        let first = bodies[1].motion!.wheel!, last = bodies[2].motion!.wheel!
+        precondition(bodies.count == 3 && first.ratio == -0.5 && last.ratio == 0.8)
+        precondition(first.center == [30,0,0] && length(last.center-[30,32.5,0])<1e-7)
+        let moved = bodies[1].motion!.matrix(turns:0.5) * SIMD4<Float>(31,0,0,1)
+        precondition(length(moved-[30,-1,0,1])<0.0001)
+        let shift = bodies[2].motion!.matrix(turns:10)
+        precondition(length(shift.columns.3-SIMD4<Float>(0,0,0,1)) < 0.0001)
+        var invalid = project
+        invalid.features[1].operation = .gear(SpurGear(teeth: 40,module: 2))
+        do {
+            _ = try Kernel.bodies(invalid)
+            fatalError("Different gear modules accepted")
+        } catch {}
+        var clock = Playback()
+        clock.update(at: 0,running:true,speed:60)
+        clock.update(at: 2,running:false)
+        precondition(clock.position(at:100)==2)
+        clock.update(at: 100,running:true,speed:-30)
+        precondition(clock.position(at:101)==1.5)
+        clock.update(at: 101,running:true,speed:120)
+        precondition(clock.position(at:102)==3.5)
+        let joint = Joint(kind:.slider,referenceCenter:.zero,axis:.x,position:2,lower:0,upper:8)
+        let linear = KinematicMotion.joint(joint,.zero)
+        precondition(linear.matrix(turns:0.375).columns.3.x == 6)
+        precondition(linear.matrix(turns:0.875).columns.3.x == -2)
+        let workspace = Workspace()
+        workspace.open(from: URL(fileURLWithPath:"examples/Transmision.foxium"),asCopy:true)
+        while workspace.busy { try await Task.sleep(for:.milliseconds(10)) }
+        precondition(workspace.location == nil && workspace.bodies.count == 4 && workspace.issue == nil)
+        let rates = workspace.bodies.compactMap { $0.motion?.wheel?.ratio }
+        precondition(rates == [1,-0.5,20.0/24.0])
+        workspace.new()
+        for feature in [a,b,drive] {
+            workspace.apply(feature)
+            while workspace.busy { try await Task.sleep(for:.milliseconds(10)) }
+            precondition(workspace.issue == nil)
+        }
+        let rev = workspace.revision
+        let view = MetalViewport()
+        view.frame = CGRect(x:0,y:0,width:640,height:480)
+        view.load(workspace.bodies)
+        view.playback = clock
+        view.draw(in:view)
+        precondition(workspace.revision == rev)
+        workspace.moveHistory(back:true)
+        while workspace.busy { try await Task.sleep(for:.milliseconds(10)) }
+        precondition(workspace.bodies.last?.id == b.id)
+        workspace.moveHistory(back:false)
+        while workspace.busy { try await Task.sleep(for:.milliseconds(10)) }
+        precondition(workspace.bodies.last?.motion?.wheel?.ratio == -0.5)
+        print("Bearing mesh and export, transmission, timing, motion limits and history passed.")
+    }
+
+    @MainActor
+    static func checkMechanisms() async throws {
+        let gear = Feature(operation: .gear(SpurGear()))
+        let project = Project(features: [gear])
+        let wheel = try Kernel.bodies(project)[0]
+        precondition(wheel.isClosedMesh() && abs(wheel.dimensions.z-8)<1e-5)
+        let solid = Feature(operation: .gear(SpurGear(bore: 0)))
+        let full = try Kernel.bodies(Project(features: [solid]))[0]
+        precondition(abs(full.volume-wheel.volume-72*Double.pi) < 0.01)
+        let data = try Kernel.export(project,body: gear.id,stl: false,deflection: 0.05)
+        let imported = Feature(operation: .imported(try Kernel.importSTEP(data)))
+        let copy = try Kernel.bodies(Project(features: [imported]))[0]
+        precondition(abs(copy.volume-wheel.volume)<0.1)
+        let anchor = Feature(operation: .box(10,10,10))
+        let arm = Feature(operation: .box(20,4,2),finish: .copper)
+        var joint = Joint(kind: .hinge,referenceCenter: [5,5,5],pivotOffset: [-5,-5,0],position: 90)
+        let hinge = Feature(operation: .joint(anchor.id,arm.id,joint))
+        let assembly = Project(features: [anchor,arm,hinge])
+        let restored = try JSONDecoder().decode(Project.self,from: JSONEncoder().encode(assembly))
+        let output = try Kernel.bodies(restored)
+        precondition(output.count == 2 && output[1].finish == .copper)
+        precondition(length(output[1].minimum - [-4,0,0]) < 0.0001)
+        precondition(length(output[1].maximum - [0,20,2]) < 0.0001)
+        joint.position = 91
+        do {
+            _ = try joint.motion(fixed: .zero,moving: .zero)
+            fatalError("Joint limit ignored")
+        } catch {}
+        let slider = Joint(kind: .slider,referenceCenter: [5,5,5],axis: .y,position: -8)
+        var slide = Feature(operation: .joint(anchor.id,arm.id,slider))
+        slide.finish = .blue
+        var track = Project(features: [anchor,arm,slide])
+        track.features[0].operation = .box(20,10,10)
+        let shifted = try Kernel.bodies(track)[1]
+        precondition(length(shifted.minimum - [5,-8,0])<0.0001 && shifted.finish == .blue)
+        let store = Workspace()
+        func wait() async throws {
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(store.issue == nil)
+        }
+        for item in assembly.features {
+            store.apply(item)
+            try await wait()
+        }
+        let changed = Feature(id: hinge.id, operation: .joint(anchor.id,arm.id,Joint(kind: .hinge,referenceCenter: [5,5,5])))
+        store.previewFeature(changed)
+        try await wait()
+        precondition(length(store.featurePreview!.last!.minimum) < 0.0001 && store.bodies.last?.minimum == output.last?.minimum)
+        store.apply(changed)
+        try await wait()
+        precondition(store.featurePreview == nil && length(store.bodies.last!.minimum) < 0.0001)
+        store.moveHistory(back:true)
+        try await wait()
+        precondition(store.bodies.last?.minimum == output.last?.minimum)
+        store.moveHistory(back:false)
+        try await wait()
+        precondition(length(store.bodies.last!.minimum) < 0.0001)
+        print("Gear opening, STEP round trip, hinge, slider, limits and persistence passed.")
+    }
+
+    @MainActor
+    static func checkHandles(_ view: MetalViewport, body: Body) {
+        let window = NSWindow(contentRect: view.bounds,styleMask: .borderless,backing: .buffered,defer: false)
+        window.contentView = view
+        view.overlay.showAxes = true
+        view.orient("Superior")
+        precondition(view.overlay.handles.map(\.index) == [0,1])
+        view.orient("Isométrica")
+        precondition(view.overlay.handles.count == 3)
+        var received: SIMD3<Double>?
+        view.onTranslate = { id, vector in
+            precondition(id == body.id)
+            received = vector
+        }
+        for handle in view.overlay.handles {
+            func event(_ kind: NSEvent.EventType, _ mm: Float) -> NSEvent {
+                let p = handle.tip + mm*handle.unit
+                let point = view.overlay.convert(CGPoint(x: CGFloat(p.x), y: CGFloat(p.y)),to: nil)
+                return NSEvent.mouseEvent(with: kind,location: point,modifierFlags: [.shift],timestamp: 0,
+                    windowNumber: window.windowNumber,context: nil,eventNumber: 1,clickCount: 1,pressure: 1)!
+            }
+            received = nil
+            view.mouseDown(with: event(.leftMouseDown,0))
+            view.mouseDragged(with: event(.leftMouseDragged,5.3))
+            precondition(view.overlay.translation[handle.index] == 5)
+            view.mouseUp(with: event(.leftMouseUp,5.3))
+            var expected = SIMD3<Double>.zero
+            expected[handle.index] = 5
+            precondition(received == expected && view.overlay.translation == .zero)
+            view.mouseDown(with: event(.leftMouseDown,0))
+            view.mouseDragged(with: event(.leftMouseDragged,-3))
+            view.cancelOperation(nil)
+            precondition(view.overlay.translation == .zero)
+        }
+        view.overlay.showAxes = false
+        precondition(view.overlay.handles.isEmpty)
+        print("XYZ drag, snapping, cancellation and hidden axes passed.")
+    }
+
+    static func checkAdvanced() throws {
+        let square = PolygonSketch(vertices: [SketchVertex(position: [0,0]),SketchVertex(position: [20,0]),
+                                             SketchVertex(position: [20,20]),SketchVertex(position: [0,20])])
+        var corner = square
+        try corner.trimCorner(0,distance: 3)
+        precondition(corner.vertices.count == 5 && corner.vertices[1].position == [3,0])
+        try corner.extendCorner(0)
+        precondition(corner == square)
+        var profile = square
+        try profile.setSegment(1,rule: .perpendicular,length: 20)
+        try profile.setSegment(2,rule: .parallel,length: 20)
+        try profile.move(1,to: [18,3])
+        try profile.solveRelations()
+        try profile.validate()
+        precondition(abs(dot(profile.vector(0),profile.vector(1))) < 1e-6)
+        precondition(abs(dot(profile.vector(1),profile.vector(2))) < 1e-6)
+        var tangent = PolygonSketch.slot
+        try tangent.setSegment(1,rule: .tangent,length: 10)
+        tangent.vertices[1].arcDegrees = 90
+        try tangent.solveRelations()
+        try tangent.validate()
+        precondition(abs(tangent.vector(1).x-tangent.vector(1).y)<0.001)
+        let sizes = ProcessInfo.processInfo.environment["FOXIUM_TEST_METRICS"] == "1" ? Metric.allCases : [.m6]
+        for size in sizes {
+            for part in Fastener.allCases {
+                let item = Feature(operation: .hardware(part,size,16))
+                let project = Project(features: [item])
+                let bodies = try Kernel.bodies(project)
+                precondition(bodies.count == 1 && bodies[0].volume > 0)
+                precondition(bodies[0].isClosedMesh(),"\(part) M\(size.rawValue)")
+                if size == .m6 && part == .bolt {
+                    let step = try Kernel.export(project,body: item.id,stl: false,deflection: 0.05)
+                    let restored = Feature(operation: .imported(try Kernel.importSTEP(step)))
+                    let copy = try Kernel.bodies(Project(features: [restored]))[0]
+                    precondition(abs(copy.volume-bodies[0].volume) < 0.1)
+                }
+            }
+        }
+        let base = Feature(operation: .box(30,20,10))
+        for distance in [-3.0, 3.0] {
+            let press = Feature(operation: .press(base.id,6,distance))
+            let body = try Kernel.bodies(Project(features: [base,press]))[0]
+            precondition(abs(body.volume-600*(10+distance))<0.001)
+        }
+        let line = Feature(operation: .polygon(PolygonSketch(openPath: true,vertices: [
+            SketchVertex(position: [0,0]),SketchVertex(position: [30,0])])))
+        let straight = Feature(operation: .sweep(line.id,2))
+        let swept = try Kernel.bodies(Project(features: [line,straight]))[0]
+        precondition(abs(swept.volume-120*Double.pi)<0.001)
+        let pin = Feature(operation: .cylinder(3,10))
+        let attach = Feature(operation: .mate(base.id,pin.id,.z,-2))
+        var assembly = Project(features: [base,pin,attach])
+        let overlap = try Kernel.overlap(assembly,base.id,attach.id)
+        precondition(abs(overlap - 18*Double.pi)<0.001)
+        assembly.features[0].operation = .box(30,20,20)
+        assembly.features[2].operation = .mate(base.id,pin.id,.z,2)
+        let moved = try Kernel.bodies(assembly)
+        let gap = try Kernel.overlap(assembly,base.id,attach.id)
+        precondition(moved.count == 2 && moved[1].minimum.z == 22 && gap == 0)
+        let a = Feature(operation: .sketch(.xy,true,0,0,10,0))
+        let b = Feature(operation: .sketch(.xy,true,0,0,5,0))
+        let transition = Feature(operation: .loft(a.id,b.id,30))
+        let document = Project(features: [a,b,transition])
+        let loaded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(document))
+        let cone = try Kernel.bodies(loaded)[0]
+        precondition(abs(cone.volume - 1750*Double.pi)<0.1)
+        let path = Feature(operation: .polygon(.slot))
+        let sweep = Feature(operation: .sweep(path.id,1))
+        let pipe = try Kernel.bodies(Project(features: [path,sweep]))[0]
+        precondition(abs(pipe.volume - (40 + 5*Double.pi)*Double.pi)<0.1)
+        print("Loft, sweep, mechanical parts, alignment and interference passed.")
+    }
+
+    static func checkMachining() throws {
+        let box = Feature(operation: .box(60,40,10), finish: .copper)
+        let legacy = #"{"plane":0,"vertices":[{"position":[0,0],"rule":"Libre"},{"position":[5,0],"rule":"Libre"},{"position":[0,5],"rule":"Libre"}]}"#
+        var old = try JSONDecoder().decode(PolygonSketch.self,from: Data(legacy.utf8))
+        try old.orient(0,degrees: 45)
+        precondition(abs(old.vector(0).x-old.vector(0).y) < 1e-8)
+        let hex = PolygonSketch.regular(6)
+        precondition(hex.vertices.count == 6 && abs(length(hex.vector(0))-15)<1e-8)
+        for plane in Plane.allCases {
+            let ellipse = Feature(operation: .ellipse(plane,0,0,5,8))
+            let extrusion = Feature(operation: .twoSided(ellipse.id,3,7))
+            let both = try Kernel.bodies(Project(features: [ellipse,extrusion]))[0]
+            let axis = 2-Int(plane.rawValue)
+            precondition(abs(both.minimum[axis]+7)<0.001 && abs(both.maximum[axis]-3)<0.001)
+            precondition(abs(both.volume-400*Double.pi)<0.001)
+        }
+        let sink = Drilling(u: 30,v: 20,diameter: 4,countersink: 8,columns: 1,rows: 1)
+        let sunk = try Kernel.bodies(Project(features: [box,Feature(operation: .drill(box.id,sink))]))[0]
+        let removed = Double.pi*(40+32.0/3.0)
+        precondition(abs(sunk.volume-24000+removed)<0.001)
+        var opened = PolygonSketch.slot
+        opened.openings = [[-5,0,2],[5,0,2]]
+        var invalid = opened
+        invalid.openings[1].x = -4
+        do {
+            _ = try Kernel.bodies(Project(features: [Feature(operation: .polygon(invalid))]))
+            fatalError("Overlapping openings accepted")
+        } catch {}
+        let opening = Feature(operation: .polygon(opened))
+        let body = try Kernel.bodies(Project(features: [opening,Feature(operation: .extrude(opening.id,5))]))[0]
+        precondition(abs(body.volume-5*(200+17*Double.pi))<0.001)
+        let support = SketchSupport(body: box.id, face: 6)
+        let triangles = try Kernel.faceTriangles(Project(features: [box]), support: support)
+        precondition(triangles.count == 6 && abs(triangles[0].x) == 30 && abs(triangles[0].y) == 20)
+        var slot = PolygonSketch.slot
+        slot.support = support
+        let sketch = Feature(operation: .polygon(slot))
+        for cut in [true,false] {
+            let extrude = Feature(operation: .relief(sketch.id,3,cut))
+            var project = Project(features: [box, sketch, extrude])
+            project = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+            for h in [10.0,15.0] {
+                project.features[0].operation = .box(60,40,h)
+                let bodies = try Kernel.bodies(project)
+                let delta = (200 + 25 * Double.pi) * 3
+                precondition(bodies.count == 1 && bodies[0].finish == .copper)
+                precondition(abs(bodies[0].volume - (2400*h + (cut ? -delta : delta))) < 0.001)
+                precondition(abs(bodies[0].dimensions.z - (cut ? h : h+3)) < 0.001)
+            }
+        }
+        let cylinder = Feature(operation: .cylinder(10,10))
+        do {
+            _ = try Kernel.faceTriangles(Project(features: [cylinder]), support: SketchSupport(body: cylinder.id,face: 1))
+            fatalError("Curved face accepted")
+        } catch {}
+        var legacyProject = Project(features: [box])
+        for version in [1,2] {
+            legacyProject.schemaVersion = version
+            let restored = try Kernel.bodies(legacyProject)
+            precondition(restored.count == 1)
+        }
+        let mirror = Feature(operation: .mirror(box.id,.yz,-5))
+        let copies = try Kernel.bodies(Project(features: [box,mirror]))
+        precondition(copies.count == 2 && abs(copies[1].maximum.x+10)<0.001)
+        let section = Feature(operation: .polygon(PolygonSketch(vertices: [
+            SketchVertex(position: [5,0]), SketchVertex(position: [10,0]),
+            SketchVertex(position: [10,20]), SketchVertex(position: [5,20])])))
+        for angle in [180.0,360.0] {
+            let turn = Feature(operation: .revolve(section.id,angle))
+            let body = try Kernel.bodies(Project(features: [section,turn]))[0]
+            precondition(abs(body.volume - 1500 * Double.pi * angle / 360) < 0.001)
+        }
+        for layout in Drilling.Layout.allCases {
+            let pattern = Drilling(layout: layout,u: 30,v: 20,diameter: 4,columns: 4)
+            let drill = Feature(operation: .drill(box.id,pattern))
+            let body = try Kernel.bodies(Project(features: [box,drill]))[0]
+            let expected = 24000 - (layout == .ring ? 4.0 : 8.0) * 40 * Double.pi
+            precondition(abs(body.volume - expected)<0.001)
+        }
+        do {
+            _ = try Drilling(diameter: 10).centers()
+            fatalError("Overlapping holes accepted")
+        } catch {}
+        print("Face sketches, arcs, slots, relief, cuts, mirror, revolution and drilling passed.")
+    }
+
+    @MainActor
+    static func main() async throws {
+        let grid = SketchGrid(size: CGSize(width: 200, height: 100), u: 0, v: 0, width: 20, height: 10)
+        let cursor = grid.point(u: -2.4, v: 3.6)
+        let snapped = grid.position(at: cursor, step: 1)
+        precondition(snapped.0 == -2 && snapped.1 == 4)
+        let exact = grid.position(at: cursor, step: 0)
+        precondition(abs(exact.0 + 2.4) < 1e-9 && abs(exact.1 - 3.6) < 1e-9)
+        precondition(SketchGrid.readableStep(for: 0.31) == 0.5)
+        for plane in Plane.allCases {
+            try await checkExtrusionPreview(plane, circle: false)
+            try await checkExtrusionPreview(plane, circle: true)
+        }
+        let boxRequest = PartProposal(kind: .box, widthMm: 60, lengthMm: 40, heightMm: 10)
+        let proposed = try boxRequest.feature(body: nil)
+        precondition(proposed.operation == .box(60,40,10))
+        do {
+            _ = try PartProposal(kind: .hole, diameterMm: 4).feature(body: UUID())
+            fatalError("Incomplete hole accepted")
+        } catch {}
+        if ProcessInfo.processInfo.environment["FOXIUM_TEST_AI"] == "1" {
+            let generated = try await PartProposal.request("Crea una caja de 60 mm de ancho, 40 mm de largo y 10 mm de altura.")
+            let box = try generated.feature(body: nil)
+            precondition(box.operation == proposed.operation)
+            print("Local assistant Spanish box passed.")
+        }
+        let plate = Feature(operation:.box(60,40,10))
+        let bore = Feature(operation:.hole(plate.id,.xy,30,20,8))
+        let drawingProject = Project(features:[plate,bore])
+        let drawing = try Kernel.drawing(drawingProject,body:bore.id,sectionY:20)
+        precondition(drawing.views.count == 4 && drawing.views[1].contains { $0.hidden == 1 })
+        let top = String(decoding:drawing.dxf(view:0),as:UTF8.self)
+        precondition(top.components(separatedBy:"\nCIRCLE\n").count == 2)
+        precondition(top.components(separatedBy:"\nLINE\n").count == 5)
+        precondition(drawing.circles[0].count == 1 && abs(drawing.circles[0][0].radius - 4) < 1e-7)
+        let annotated = try drawing.pdf(title:"Test",diameter:0,tolerance:0.05)
+        let labels = PDFDocument(data:annotated)!.string!
+        precondition(labels.contains("Ø8") && labels.contains("± 0.05"))
+        do {
+            _ = try drawing.pdf(title:"Test",tolerance:-1)
+            fatalError("Negative tolerance accepted")
+        } catch {}
+        print("DXF native circle and PDF diameter and tolerances passed.")
+        let section = drawing.views[3]
+        precondition(section.count == 8 && section.allSatisfy { max($0.x1,$0.x2) <= 26.0001 || min($0.x1,$0.x2) >= 33.9999 })
+        var strokes = 0
+        TechnicalDrawing.hatch(section,spacing:3) { a,b in
+            precondition(b.x <= 26.0001 || a.x >= 33.9999)
+            strokes += 1
+        }
+        precondition(strokes > 8)
+        let dxf = String(decoding:drawing.dxf(view:3),as:UTF8.self)
+        precondition(dxf.contains("$INSUNITS\n70\n4\n") && dxf.components(separatedBy:"\nLINE\n").count == 9)
+        precondition(dxf.contains("SECCION") && dxf.contains("60.0") && dxf.hasSuffix("0\nEOF\n"))
+        let pdf = try drawing.pdf(title:"Placa")
+        let doc = PDFDocument(data:pdf)!
+        precondition(doc.pageCount == 1 && abs(doc.page(at:0)!.bounds(for:.mediaBox).width - 842) < 1)
+        precondition(doc.string?.contains("Placa") == true)
+        let plain = try Kernel.drawing(drawingProject,body:bore.id,sectionY:nil)
+        precondition(plain.views.count == 3)
+        do {
+            _ = try Kernel.drawing(drawingProject,body:bore.id,sectionY:55)
+            fatalError("Section outside body accepted")
+        } catch {}
+        for paper in DrawingPaper.allCases {
+            let bytes = try drawing.pdf(title:"Test",paper:paper)
+            let sheet = PDFDocument(data:bytes)!
+            let rect = sheet.page(at:0)!.bounds(for:.mediaBox)
+            precondition(abs(rect.width*25.4/72-paper.size.0)<0.5 && abs(rect.height*25.4/72-paper.size.1)<0.5)
+            precondition(sheet.string?.contains(paper.rawValue) == true)
+        }
+        try checkEngineering()
+        try await checkTransmission()
+        try await checkMechanisms()
+        try checkAdvanced()
+        try checkMachining()
+        try await checkPolygon()
+        try await checkModeling()
+        try await checkDetails()
+        try await checkDocuments()
+        try await checkAgentExport()
+        if MTLCreateSystemDefaultDevice() != nil {
+            let viewport = MetalViewport()
+            precondition(viewport.isAccessibilityElement() && viewport.accessibilityLabel() == "Modelo 3D")
+            precondition(viewport.canRender, "The Metal pipeline could not be initialized.")
+            viewport.frame = CGRect(x: 0, y: 0, width: 640, height: 480)
+            let sample = try Kernel.bodies(Project(features: [Feature(operation: .box(60, 40, 10))]))
+            viewport.load(sample)
+            viewport.selected = [sample[0].id]
+            viewport.overlay.showDimensions = true
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 480,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+            for preset in ["Frontal", "Posterior", "Superior", "Inferior", "Lateral", "Izquierda"] {
+                viewport.orient(preset)
+                viewport.overlay.draw(viewport.overlay.bounds)
+                precondition(viewport.overlay.preset(at: CGPoint(x: 579, y: 419)) == preset, preset)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            checkHandles(viewport,body: sample[0])
+            print("Metal pipeline, dimensions and navigation cube passed.")
+        }
+
+        let store = Workspace()
+        store.startAgent()
+        guard let transport = store.session else { fatalError(store.issue ?? "MCP session failed") }
+        defer { store.stopAgent() }
+        let helper = ProcessInfo.processInfo.environment["FOXIUM_TEST_HELPER"] ?? ""
+        if FileManager.default.isExecutableFile(atPath: helper) {
+            let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                process.arguments = ["python3", "tests/mcp_stdio.py", helper]
+                var env = ProcessInfo.processInfo.environment
+                env["FOXIUM_SOCKET"] = transport.path
+                env["FOXIUM_TOKEN"] = transport.token
+                process.environment = env
+                process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                do { try process.run() }
+                catch { continuation.resume(throwing: error) }
+            }
+            precondition(status == 0, "MCP transport check failed.")
+        }
+        store.stopAgent()
+        store.startAgent()
+        guard let session = store.session else { fatalError("Missing local test session") }
+        let operations = try JSONDecoder().decode([AgentOperation].self,
+                                                  from: Data(contentsOf: URL(fileURLWithPath: "tests/plate.json")))
+        func request(_ tool: String, token: String = session.token, base: Int? = nil,
+                     document: UUID? = nil, key: String? = nil, plan: UUID? = nil, commands: [AgentOperation]? = nil) -> AgentRequest {
+            AgentRequest(token: token, tool: tool, documentId: document ?? store.project.documentId, bodyId: nil,
+                         baseRevision: base, requestId: key, planId: plan, operations: commands, format: nil, buildVolumeMm: nil)
+        }
+        let denied = await store.agentCall(request("get_document_summary", token: "wrong"))
+        precondition(denied.error == "NOT_AUTHORIZED")
+        let foreign = await store.agentCall(request("get_document_summary", document: UUID()))
+        precondition(foreign.error == "NOT_AUTHORIZED")
+        let proposal = request("propose_design", base: store.revision, key: "plate", commands: operations)
+        let reply = await store.agentCall(proposal)
+        precondition(reply.status == "pending_approval", reply.error ?? "")
+        precondition(store.project.features.isEmpty && store.bodies.isEmpty && store.revision == 0)
+        let expected = 40000 - 360 * Double.pi
+        precondition(abs((reply.measurements?.first?.volumeMm3 ?? 0) - expected) < 0.04)
+        let retry = await store.agentCall(proposal)
+        precondition(retry.planId == reply.planId)
+        let opened = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(store.project.applying(operations)))
+        let reopened = try Kernel.bodies(opened)
+        precondition(abs(reopened[0].volume - expected) < 0.04)
+        precondition(reopened[0].isClosedMesh())
+        store.resolveAgent(approve: false)
+        let status = await store.agentCall(request("get_plan_status", plan: reply.planId))
+        precondition(status.status == "discarded" && store.preview == nil && store.revision == 0)
+
+        let invalid = try JSONDecoder().decode([AgentOperation].self, from: Data("[{\"type\":\"create_box\",\"widthMm\":-1,\"lengthMm\":1,\"heightMm\":1}]".utf8))
+        let bad = await store.agentCall(request("propose_design", base: 0, key: "bad", commands: invalid))
+        precondition(bad.error?.hasPrefix("INVALID_GEOMETRY") == true && store.project.features.isEmpty)
+
+        let pending = await store.agentCall(request("propose_design", base: 0, key: "obsolete", commands: operations))
+        precondition(pending.status == "pending_approval")
+        store.apply(Feature(operation: .box(60, 40, 10)))
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.revision == 1 && store.bodies.count == 1)
+        let obsolete = await store.agentCall(request("get_plan_status", plan: pending.planId))
+        precondition(obsolete.status == "stale_revision" && store.preview == nil)
+        let stale = await store.agentCall(request("propose_design", base: 0, key: "late", commands: operations))
+        precondition(stale.error == "STALE_REVISION")
+        store.moveHistory(back: true)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.revision == 2 && store.bodies.isEmpty)
+        store.moveHistory(back: false)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.revision == 3 && abs(store.bodies[0].volume - 24000) < 0.024)
+        let approved = await store.agentCall(request("propose_design", base: 3, key: "approved", commands: operations))
+        precondition(approved.status == "pending_approval")
+        guard let approvedId = approved.planId else { fatalError("No plan") }
+        store.commitLocallyApprovedPlan(approvedId)
+        precondition(store.project.features.count == 6 && store.revision == 4)
+        store.moveHistory(back: true)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.project.features.count == 1 && store.revision == 5)
+        let edit = try JSONDecoder().decode([AgentOperation].self, from: Data("""
+        [{"type":"set_parameter","featureId":"\(store.project.features[0].id)","parameter":"height","valueMm":12}]
+        """.utf8))
+        let change = await store.agentCall(request("propose_design", base: 5, key: "height", commands: edit))
+        guard let changeId = change.planId else { fatalError(change.error ?? "No edit plan") }
+        precondition(abs((store.preview?.first?.volume ?? 0) - 28800) < 0.03)
+        store.stopAgent()
+        store.commitLocallyApprovedPlan(changeId)
+        precondition(store.pendingAgentPlan == nil && store.preview == nil && store.revision == 5)
+        store.startAgent()
+        let revoked = await store.agentCall(request("get_document_summary"))
+        precondition(revoked.error == "NOT_AUTHORIZED")
+        guard let renewed = store.session else { fatalError("No replacement session") }
+        let updated = await store.agentCall(request("propose_design", token: renewed.token, base: 5,
+                                                   key: "height", commands: edit))
+        guard let updatedId = updated.planId else { fatalError(updated.error ?? "No renewed plan") }
+        store.commitLocallyApprovedPlan(updatedId)
+        precondition(store.revision == 6 && abs(store.bodies[0].volume - 28800) < 0.03)
+        for (width, fits) in [(256.0, true), (50.0, false)] {
+            let analysis = await store.agentCall(AgentRequest(token: renewed.token, tool: "analyze_printability",
+                documentId: store.project.documentId, bodyId: store.bodies[0].id, baseRevision: nil,
+                requestId: nil, planId: nil, operations: nil, format: nil, buildVolumeMm: [width, 256, 256]))
+            precondition(analysis.meshClosed == true && analysis.fitsBuildVolume == fits)
+        }
+        print("Workspace, MCP revisions, revocation, parameter edit and printability passed.")
+    }
+    @MainActor
+    static func checkPolygon() async throws {
+        var profile = PolygonSketch(vertices: [
+            SketchVertex(position: [0, 0], rule: .horizontal),
+            SketchVertex(position: [60, 0], rule: .vertical),
+            SketchVertex(position: [60, 40], rule: .horizontal),
+            SketchVertex(position: [0, 40], rule: .vertical)
+        ])
+        try profile.setSegment(0, rule: .horizontal, length: 50)
+        precondition(profile.vertices[2].position == [50, 40])
+        try profile.move(2, to: [55, 42])
+        precondition(profile.vertices[1].position == [55, 0] && profile.vertices[3].position == [0, 42])
+        try profile.setSegment(2, rule: .rigid, length: 55)
+        let prior = profile
+        do {
+            try profile.setSegment(0, rule: .horizontal, length: 60)
+            fatalError("Conflicting constraint accepted")
+        } catch { precondition(profile == prior) }
+        for plane in Plane.allCases {
+            profile.plane = plane
+            var sketch = Feature(operation: .polygon(profile))
+            let extrusion = Feature(operation: .extrude(sketch.id, 5))
+            let store = Workspace()
+            func wait() async throws {
+                while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            store.apply(sketch)
+            try await wait()
+            store.apply(extrusion)
+            try await wait()
+            precondition(abs(store.bodies[0].volume - 11550) < 0.01)
+            var edited = profile
+            try edited.setSegment(1, rule: .vertical, length: 30)
+            sketch.operation = .polygon(edited)
+            store.apply(sketch)
+            try await wait()
+            let data = try JSONEncoder().encode(store.project)
+            let reopened = try JSONDecoder().decode(Project.self, from: data)
+            precondition(reopened.features[0].operation == .polygon(edited))
+            let output = try Kernel.bodies(reopened)
+            precondition(abs(output[0].volume - 8250) < 0.01 && output[0].isClosedMesh())
+            let revision = store.revision
+            edited.vertices[0].position.y = 4
+            sketch.operation = .polygon(edited)
+            store.apply(sketch)
+            try await wait()
+            precondition(store.issue != nil && store.revision == revision)
+            store.moveHistory(back: true)
+            try await wait()
+            precondition(abs(store.bodies[0].volume - 11550) < 0.01)
+        }
+        print("Polygon dimensions, constraint propagation, conflicts, extrusion and history passed.")
+    }
+
+    @MainActor
+    static func checkDetails() async throws {
+        let store = Workspace()
+        func wait() async throws {
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        let box = Feature(operation: .box(60, 40, 10), finish: .jade)
+        store.apply(box)
+        try await wait()
+        let body = store.bodies[0]
+        guard let edge = body.nearestEdge(to: SIMD3(0, 0, 5), within: 0.1),
+              let top = stride(from: 0, to: body.vertices.count, by: 3).first(where: { i in
+                  body.vertices[i...i+2].allSatisfy { $0.z == 10 }
+              }) else { fatalError("Box selection failed") }
+        let face = body.vertices[top].face + 1
+        precondition(body.nearestEdge(to: SIMD3(30,20,10), within: 0.1) == nil)
+        for (kind, volume) in [(DetailKind.fillet, 24000 - 10*(4-Double.pi)), (.chamfer, 23980), (.shell, 7872)] {
+            let selection = Detail(kind: kind, face: kind == .shell ? face : 0, edge: kind == .shell ? 0 : edge)
+            let feature = Feature(operation: .detail(box.id, selection, 2))
+            store.previewFeature(feature)
+            try await wait()
+            guard let preview = store.featurePreview?.first else { fatalError(store.issue ?? "Missing preview") }
+            precondition(abs(preview.volume - volume) < 0.03 && preview.isClosedMesh())
+            precondition(store.project.features.count == 1 && store.bodies[0].id == box.id)
+            store.apply(feature)
+            try await wait()
+            precondition(store.featurePreview == nil && store.bodies[0].finish == .jade)
+            let data = try JSONEncoder().encode(store.project)
+            let restored = try Kernel.bodies(JSONDecoder().decode(Project.self, from: data))
+            precondition(abs(restored[0].volume - volume) < 0.03)
+            store.moveHistory(back: true)
+            try await wait()
+            precondition(store.bodies[0].id == box.id)
+        }
+        store.moveHistory(back: false)
+        try await wait()
+        let revision = store.revision
+        var edit = store.project.features[1]
+        let shell = Detail(kind: .shell, face: face, edge: 0)
+        edit.operation = .detail(box.id, shell, 15)
+        store.apply(edit)
+        try await wait()
+        precondition(store.issue != nil && store.revision == revision && abs(store.bodies[0].volume - 7872) < 0.03)
+        edit.operation = .detail(box.id, shell, 1)
+        store.issue = nil
+        store.apply(edit)
+        try await wait()
+        precondition(store.issue == nil && abs(store.bodies[0].volume - 4164) < 0.03)
+        let step = try Kernel.export(store.project, body: edit.id, stl: false, deflection: 0.05)
+        let imported = try Kernel.importSTEP(step)
+        let reopened = try Kernel.bodies(Project(features: [Feature(operation: .imported(imported))]))
+        precondition(abs(reopened[0].volume - 4164) < 0.03)
+        print("Edge picking, fillet, chamfer, shell, edit recovery and STEP passed.")
+    }
+
+    @MainActor
+    static func checkModeling() async throws {
+        let store = Workspace()
+        func wait() async throws {
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(store.issue == nil, store.issue ?? "")
+        }
+        let box = Feature(operation: .box(60, 40, 10), finish: .copper)
+        let copy = Feature(operation: .transform(box.id, Placement(x: 30, copy: true)))
+        store.apply(box)
+        try await wait()
+        precondition(store.bodies[0].outlines.count == 24)
+        store.previewFeature(copy)
+        try await wait()
+        precondition(store.featurePreview?.count == 2 && store.bodies.count == 1)
+        store.apply(copy)
+        try await wait()
+        precondition(store.bodies.count == 2 && store.bodies.allSatisfy { $0.finish == .copper })
+        store.select([box.id, copy.id])
+        precondition(store.selectionIDs == [copy.id, box.id])
+        store.apply(Feature(operation: .transform(copy.id, Placement(z: 7, degrees: 90))))
+        try await wait()
+        precondition(store.selectionIDs.count == 2 && store.project.features.count == 4)
+        for body in store.bodies {
+            precondition(abs(body.minimum.z - 7) < 0.001 && abs(body.dimensions.x - 40) < 0.001)
+        }
+        store.moveHistory(back: true)
+        try await wait()
+        precondition(store.project.features.count == 2 && store.bodies.allSatisfy { abs($0.minimum.z) < 0.001 })
+        for op in [Operation.fuse(box.id, copy.id), .common(box.id, copy.id), .cut(box.id, copy.id)] {
+            store.apply(Feature(operation: op))
+            try await wait()
+            let data = try JSONEncoder().encode(store.project)
+            let restored = try Kernel.bodies(JSONDecoder().decode(Project.self, from: data))
+            let volume = op == .fuse(box.id, copy.id) ? 36000.0 : 12000.0
+            precondition(restored.count == 1 && abs(restored[0].volume - volume) < 0.01)
+            precondition(restored[0].finish == .copper && restored[0].isClosedMesh())
+            store.moveHistory(back: true)
+            try await wait()
+        }
+        store.apply(Feature(id: copy.id, operation: .transform(box.id, Placement(x: 100, copy: true))))
+        try await wait()
+        let revision = store.revision
+        store.apply(Feature(operation: .fuse(box.id, copy.id)))
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.issue != nil && store.revision == revision && store.bodies.count == 2)
+        print("Transforms, multi-selection, outlines, appearance, booleans and recovery passed.")
+    }
+
+    @MainActor
+    static func checkAgentExport() async throws {
+        var clock = Date()
+        let store = Workspace(now: { clock })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { store.stopAgent(); try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("Export.step")
+        let box = Feature(operation: .box(60, 40, 10))
+        store.apply(box)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        store.selected = nil
+        store.startAgent()
+        guard let session = store.session else { fatalError(store.issue ?? "Missing session") }
+        func propose(_ key: String) async -> AgentReply {
+            await store.agentCall(AgentRequest(token: session.token, tool: "propose_export",
+                documentId: store.project.documentId, bodyId: box.id, baseRevision: 1,
+                requestId: key, planId: nil, operations: nil, format: "step", buildVolumeMm: nil))
+        }
+        for status in ["discarded", "expired", "error", "applied"] {
+            let reply = await propose(status)
+            guard let id = reply.planId else { fatalError(reply.error ?? "Missing export plan") }
+            precondition(reply.status == "pending_approval" && !FileManager.default.fileExists(atPath: file.path))
+            if status == "expired" { clock.addTimeInterval(120) }
+            let target = status == "error" ? folder : file
+            store.commitLocallyApprovedPlan(id, destination: status == "discarded" ? nil : target)
+            if store.busy {
+                let concurrent = await propose("concurrent")
+                precondition(concurrent.error == "BUSY")
+            }
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            let retry = await propose(status)
+            precondition(retry.planId == id && retry.status == status)
+            precondition((store.issue != nil) == (status == "error"))
+            store.issue = nil
+            precondition(store.selected == nil && store.revision == 1 && store.pendingAgentPlan == nil)
+            precondition(FileManager.default.fileExists(atPath: file.path) == (status == "applied"))
+        }
+        _ = try Kernel.importSTEP(Kernel.read(file))
+        let pending = await propose("session")
+        precondition(pending.status == "pending_approval")
+        clock = session.expires
+        let denied = await propose("session")
+        precondition(denied.error == "NOT_AUTHORIZED" && store.session == nil && store.pendingAgentPlan == nil)
+        print("MCP export cancellation, expiry, write errors, concurrency and retry passed.")
+    }
+
+    @MainActor
+    static func checkDocuments() async throws {
+        let store = Workspace()
+        defer { store.stopAgent() }
+        func waitForWork(expectError: Bool = false) async throws {
+            while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+            precondition((store.issue != nil) == expectError, store.issue ?? "Expected a file error")
+            store.issue = nil
+        }
+        func checkPlate(_ width: Double = 60) {
+            precondition(store.bodies.count == 1)
+            let body = store.bodies[0]
+            precondition(simd_length_squared(body.dimensions - SIMD3(width, 40, 10)) < 1e-6)
+            precondition(abs(body.volume - (width * 400 - 160 * Double.pi)) < 0.03)
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("Placa.foxium")
+        let copy = folder.appendingPathComponent("Copia.foxium")
+        let step = folder.appendingPathComponent("Placa.step")
+        let sketch = Feature(operation: .sketch(.xy, false, 0, 0, 60, 40))
+        let extrusion = Feature(operation: .extrude(sketch.id, 10))
+        let hole = Feature(operation: .hole(extrusion.id, .xy, 30, 20, 8))
+        for feature in [sketch, extrusion, hole] {
+            store.apply(feature)
+            try await waitForWork()
+        }
+        checkPlate()
+        store.apply(Feature(id: sketch.id, operation: .sketch(.xy, false, 0, 0, 64, 40)))
+        try await waitForWork()
+        checkPlate(64)
+        for back in [true, false, true] {
+            store.moveHistory(back: back)
+            try await waitForWork()
+            checkPlate(back ? 60 : 64)
+        }
+        store.save(to: file)
+        try await waitForWork()
+        precondition(!store.dirty && store.location == file)
+        store.moveHistory(back: false)
+        try await waitForWork()
+        let revision = store.revision
+        store.save(to: folder)
+        try await waitForWork(expectError: true)
+        var incompatible = store.project
+        incompatible.schemaVersion += 1
+        for data in [Data("{".utf8), try JSONEncoder().encode(incompatible)] {
+            try data.write(to: copy)
+            store.open(from: copy)
+            try await waitForWork(expectError: true)
+            precondition(store.dirty && store.location == file && store.revision == revision && store.canUndo)
+            checkPlate(64)
+        }
+        try Kernel.read(file).write(to: copy)
+        store.startAgent()
+        precondition(store.session != nil, store.issue ?? "Session missing")
+        store.open(from: copy)
+        try await waitForWork()
+        precondition(store.session == nil && store.location == copy && !store.dirty)
+        precondition(!store.canUndo && !store.canRedo && store.selected == hole.id)
+        checkPlate()
+        let stl = URL(fileURLWithPath: CommandLine.arguments[1])
+        for destination in [folder, step, stl] {
+            var success: Bool?
+            store.export(to: destination, body: hole.id, stl: destination == stl, deflection: 0.05) { success = $0 }
+            try await waitForWork(expectError: destination == folder)
+            precondition(success == (destination != folder))
+        }
+        store.new()
+        store.importSTEP(from: step)
+        try await waitForWork()
+        checkPlate()
+        store.save(to: copy)
+        try await waitForWork()
+        try FileManager.default.removeItem(at: step)
+        store.new()
+        store.open(from: copy)
+        try await waitForWork()
+        checkPlate()
+        print("Document recovery, sketch history, STEP, embedded B-Rep and STL export passed.")
+    }
+
+    @MainActor
+    static func checkExtrusionPreview(_ plane: Plane, circle: Bool) async throws {
+        let store = Workspace()
+        let sketch = Feature(operation: .sketch(plane, circle, -3, 7, circle ? 4 : 60, circle ? 0 : 40))
+        store.apply(sketch)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let revision = store.revision
+        let extrusion = Feature(operation: .extrude(sketch.id, 10))
+        store.previewFeature(extrusion)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        guard let preview = store.featurePreview?.first else { fatalError(store.issue ?? "Missing preview") }
+        let expectedVolume = circle ? 160 * Double.pi : 24000
+        precondition(abs(preview.volume - expectedVolume) < 0.024)
+        let normal = 2 - Int(plane.rawValue)
+        var minimum = circle ? [-7.0, 3.0] : [-3.0, 7.0]
+        var dimensions = circle ? [8.0, 8.0] : [60.0, 40.0]
+        minimum.insert(0, at: normal)
+        dimensions.insert(10, at: normal)
+        precondition(simd_length_squared(preview.dimensions - SIMD3(dimensions)) < 1e-6)
+        precondition(simd_length_squared(SIMD3<Double>(preview.minimum) - SIMD3(minimum)) < 1e-6)
+        precondition(store.bodies.isEmpty && store.project.features.count == 1 && store.revision == revision)
+        store.clearFeaturePreview()
+        precondition(store.featurePreview == nil)
+        store.previewFeature(extrusion)
+        store.clearFeaturePreview()
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.featurePreview == nil)
+        store.apply(extrusion)
+        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(store.bodies.first?.id == extrusion.id && store.project.features.count == 2)
+        precondition(store.bodies.first?.dimensions == preview.dimensions)
+    }
+
+}

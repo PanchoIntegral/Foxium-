@@ -1,0 +1,4 @@
+module FoxiumEngine {
+    header "foxium.h"
+    export *
+}
