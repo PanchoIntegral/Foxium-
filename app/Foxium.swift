@@ -616,6 +616,7 @@ struct WorkspaceView: View {
     @State private var drawing = false
     @State private var simulating = false
     @State private var exploding = false
+    @State private var milling = false
     @State private var faceTriangles: [SIMD2<Double>] = []
     @State private var polygonEditor: Feature?
     @State private var camera = "Isométrica"
@@ -793,6 +794,9 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $exploding) {
             ExplodedView(bodies: store.bodies, selected: Set(store.selectionIDs))
+        }
+        .sheet(isPresented: $milling) {
+            if case .bend(let bend) = selection?.operation { ToolpathPreview(bend: bend) }
         }
         .sheet(isPresented: $assistant) {
             AssistantSheet(bodyID: store.selectionIDs.count == 1 ? bodySelection?.id : nil) { feature in
@@ -1020,6 +1024,7 @@ struct WorkspaceView: View {
                         do { try bend.flatDXF().write(to:url,options:.atomic) }
                         catch { store.issue = error.localizedDescription }
                     }
+                    Button("Simular fresado exterior del desarrollo…") { milling = true }
                 }
                 Button("Plano técnico 2D · PDF y DXF…") { drawing = true }
             }
