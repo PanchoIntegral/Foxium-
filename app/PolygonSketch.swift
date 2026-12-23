@@ -121,7 +121,7 @@ struct PolygonSketch: Codable, Equatable {
             }
             if !changed { self = candidate; return }
         }
-        throw CADFailure.message("Las relaciones entran en conflicto. Libera un segmento.")
+        throw CADFailure.message("No se pudieron cumplir todas las relaciones a la vez. Libera un segmento.")
     }
 
     mutating func trimCorner(_ i: Int, distance: Double) throws {

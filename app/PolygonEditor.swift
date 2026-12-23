@@ -16,6 +16,8 @@ struct PolygonEditor: View {
     @State private var dragStart: PolygonSketch?
     @State private var dragging: Int?
     @State private var history: [PolygonSketch] = []
+    @State private var rejected: PolygonSketch?
+    @State private var diagnosis: [String] = []
 
     init(store: Workspace, feature: Feature, profile: PolygonSketch, triangles: [SIMD2<Double>] = []) {
         self.triangles = triangles
@@ -36,11 +38,27 @@ struct PolygonEditor: View {
             try update(&next)
             try next.solveRelations()
             warning = nil
+            rejected = nil
             store.issue = nil
             guard next != sketch else { return }
             if record { history = Array(history.suffix(49)) + [sketch] }
             sketch = next
-        } catch { warning = error.localizedDescription }
+        } catch {
+            warning = error.localizedDescription
+            rejected = next == sketch ? nil : next
+        }
+    }
+
+    // Off the main thread and only once the sketch rests, so dragging 128 vertices stays fluid.
+    private func diagnose() async {
+        diagnosis = []
+        let subject = rejected ?? sketch
+        guard (try? await Task.sleep(for: .milliseconds(150))) != nil else { return }
+        let result = await Task.detached { subject.diagnose() }.value
+        guard !Task.isCancelled else { return }
+        let unsettled = rejected != nil && result.freedom != nil
+        diagnosis = (unsettled ? ["Las reglas calculadas son compatibles, pero el ajuste no terminó."] : [])
+            + result.lines(for: subject)
     }
 
     var body: some View {
@@ -82,6 +100,12 @@ struct PolygonEditor: View {
                             Text("Haz clic en la cuadrícula para colocar el primer punto.").foregroundStyle(.secondary)
                         }
                         Divider()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(rejected == nil ? "Restricciones" : "Cambio descartado").font(.headline)
+                            ForEach(diagnosis.isEmpty ? ["Calculando…"] : diagnosis, id: \.self) { Text($0).font(.callout) }
+                            Text("Diagnóstico local. Puede variar con tramos alineados.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Divider()
                         Button("Añadir hueco",systemImage: "plus.circle") {
                             change { $0.openings.append([0,0,2]) }
                         }.disabled(sketch.openings.count >= 32 || sketch.isPath)
@@ -118,6 +142,7 @@ struct PolygonEditor: View {
                         selected = max(0, previous.vertices.count - 1)
                         store.issue = nil
                         warning = nil
+                        rejected = nil
                     }
                 }.disabled(history.isEmpty)
                 Button("Alejar", systemImage: "minus.magnifyingglass") { span = min(12000, span * 1.5) }
@@ -136,6 +161,7 @@ struct PolygonEditor: View {
         }
         .padding(20).frame(minWidth: 810, idealWidth: 940, minHeight: 530, idealHeight: 620)
         .disabled(store.busy).interactiveDismissDisabled()
+        .task(id: rejected ?? sketch) { await diagnose() }
     }
 
     private func coordinate(_ i: Int, axis: Int) -> Binding<Double> {

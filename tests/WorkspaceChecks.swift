@@ -340,6 +340,92 @@ struct WorkspaceChecks {
         print("Loft, sweep, mechanical parts, alignment and interference passed.")
     }
 
+    static func checkConstraints() throws {
+        // The counts must not depend on the size or the distance to the origin.
+        for scale in [0.01, 1, 100] {
+            for origin in [SIMD2<Double>.zero, [5000,-3000]] {
+                var line = PolygonSketch(openPath: true,vertices: [
+                    SketchVertex(position: origin), SketchVertex(position: origin + [30*scale,40*scale])])
+                precondition(line.diagnose() == SketchDiagnosis(freedom: 4))
+                line.vertices[0].fixed = true
+                precondition(line.diagnose().freedom == 2)
+                try line.setSegment(0,rule: .horizontal,length: 50*scale)
+                precondition(line.diagnose().freedom == 1)
+                line.vertices[0].lockedLength = 50*scale
+                precondition(line.diagnose() == SketchDiagnosis(freedom: 0))
+                line.vertices[1].fixed = true
+                precondition(line.diagnose() == SketchDiagnosis(freedom: 0,dependent: [0]))
+                line.vertices[0].lockedLength = 60*scale
+                precondition(line.diagnose() == SketchDiagnosis(freedom: nil,conflicting: [0]))
+            }
+        }
+
+        // Closed profiles include P4 → P1. The redundant length involves only P1 → P2 and its loop.
+        var box = PolygonSketch(vertices: [
+            SketchVertex(position: [0,0],lockedLength: 20,fixed: true,rule: .horizontal),
+            SketchVertex(position: [20,0],rule: .vertical), SketchVertex(position: [20,10],rule: .horizontal),
+            SketchVertex(position: [0,10],rule: .vertical)])
+        precondition(box.diagnose() == SketchDiagnosis(freedom: 1))
+        box.vertices[2].lockedLength = 20
+        precondition(box.diagnose() == SketchDiagnosis(freedom: 1,dependent: [0,1,2,3]))
+        box.vertices[2].lockedLength = 30
+        let before = box
+        let conflict = box.diagnose()
+        precondition(conflict == SketchDiagnosis(freedom: nil,conflicting: [0,1,2,3]))
+        precondition(conflict.lines(for: box)[0].contains("P4 → P1"))
+        do {
+            try box.solveRelations()
+            fatalError("Incompatible cycle accepted")
+        } catch { precondition(box == before) }
+
+        func triangle(_ sides: [Double], _ points: [SIMD2<Double>]) -> SketchDiagnosis {
+            PolygonSketch(vertices: zip(points,sides).map { SketchVertex(position: $0,lockedLength: $1) }).diagnose()
+        }
+        precondition(triangle([10,10,30],[[0,0],[10,0],[5,8]]) == SketchDiagnosis(freedom: nil,conflicting: [0,1,2]))
+        precondition(triangle([10,10,10],[[0,0],[7,1],[5,3]]).freedom == 3)
+        precondition(triangle([10,10,10],[[0,0],[5,0],[9,0]]).freedom == 3)  // Aligned start, solvable.
+
+        // Local count: two aligned lengths between fixed points look mobile and dependent.
+        let aligned = PolygonSketch(openPath: true,vertices: [
+            SketchVertex(position: [0,0],lockedLength: 5,fixed: true),
+            SketchVertex(position: [5,0],lockedLength: 5), SketchVertex(position: [10,0],fixed: true)])
+        precondition(aligned.diagnose() == SketchDiagnosis(freedom: 1,dependent: [0,1]))
+
+        // Arcs and other relations are declared, never presented as a total.
+        let slot = PolygonSketch.slot
+        let partial = slot.diagnose()
+        precondition(partial == SketchDiagnosis(freedom: 4,outside: [1,3]))
+        precondition(partial.lines(for: slot)[0].hasPrefix("Cálculo parcial"))
+        for rule in [SegmentRule.rigid,.parallel,.perpendicular,.tangent,.equal] {
+            var other = PolygonSketch.regular(4)
+            try other.setSegment(1,rule: rule,length: length(other.vector(1)))
+            precondition(other.diagnose() == SketchDiagnosis(freedom: 8,outside: [1]))
+        }
+        precondition(PolygonSketch().diagnose().freedom == 0)
+        let legacy = #"{"plane":0,"vertices":[{"position":[0,0],"rule":"Libre"},{"position":[5,0],"rule":"Libre"},{"position":[0,5],"rule":"Libre"}]}"#
+        let old = try JSONDecoder().decode(PolygonSketch.self,from: Data(legacy.utf8))
+        precondition(old.diagnose() == SketchDiagnosis(freedom: 6))
+
+        var large = PolygonSketch.regular(128,radius: 100)
+        for i in large.vertices.indices { large.vertices[i].lockedLength = length(large.vector(i)) }
+        let clock = ContinuousClock()
+        var result = SketchDiagnosis()
+        let solvable = clock.measure { result = large.diagnose() }
+        precondition(result == SketchDiagnosis(freedom: 128))
+        var moved = large
+        let drag = try clock.measure {
+            try moved.move(0,to: [101,1])
+            try? moved.solveRelations()
+        }
+        large.vertices[0].lockedLength = 900
+        let failing = clock.measure { result = large.diagnose() }
+        precondition(result.freedom == nil && result.conflicting.count == 128)
+        var stuck = large
+        let rejection = clock.measure { try? stuck.solveRelations() }
+        precondition(stuck == large)
+        print("Degrees of freedom, dependent and incompatible rules passed. 128 vertices: \(solvable), conflict \(failing), drag \(drag), rejected drag \(rejection).")
+    }
+
     static func checkMachining() throws {
         let box = Feature(operation: .box(60,40,10), finish: .copper)
         let legacy = #"{"plane":0,"vertices":[{"position":[0,0],"rule":"Libre"},{"position":[5,0],"rule":"Libre"},{"position":[0,5],"rule":"Libre"}]}"#
@@ -498,6 +584,7 @@ struct WorkspaceChecks {
             precondition(sheet.string?.contains(paper.rawValue) == true)
         }
         try checkEngineering()
+        try checkConstraints()
         try await checkTransmission()
         try await checkMechanisms()
         try checkAdvanced()
